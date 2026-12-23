@@ -1,0 +1,30 @@
+[project]
+name = "sheetlake"
+version = "0.1.0"
+description = "Find the tables, types, matching columns and links in a folder of messy Excel files. Runs offline."
+requires-python = ">=3.12"
+dependencies = [
+    "duckdb",
+    "fastapi>=0.168.4",
+    "numpy",
+    "pyarrow",
+    "python-calamine",
+    "rapidfuzz",
+    "scikit-learn",
+    "uvicorn>=0.58.0",
+]
+
+[project.scripts]
+sheetlake = "sheetlake.cli:main"
+sheetlake-load = "sheetlake.load:main"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "openpyxl",
+    "pytest",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
