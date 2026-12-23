@@ -3,7 +3,7 @@ name = "sheetlake"
 version = "0.1.0"
 license = "MIT"
 license-files = ["LICENSE"]
-description = "Find the tables, types, matching columns and links in a folder of messy Excel files. Runs offline."
+description = "Turn a company's Excel files into clean data with full history that any app can plug into. Self-hosted."
 requires-python = ">=3.12"
 dependencies = [
     "duckdb",
@@ -15,6 +15,10 @@ dependencies = [
     "scikit-learn",
     "uvicorn>=0.58.0",
 ]
+
+[project.urls]
+Repository = "https://github.com/vijay-2155/sheetlake"
+Issues = "https://github.com/vijay-2155/sheetlake/issues"
 
 [project.scripts]
 sheetlake = "sheetlake.cli:main"
