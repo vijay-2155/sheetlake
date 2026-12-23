@@ -1,6 +1,8 @@
 [project]
 name = "sheetlake"
 version = "0.1.0"
+license = "MIT"
+license-files = ["LICENSE"]
 description = "Find the tables, types, matching columns and links in a folder of messy Excel files. Runs offline."
 requires-python = ">=3.12"
 dependencies = [

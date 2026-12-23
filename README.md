@@ -114,3 +114,7 @@ Public files used: [VEnron2](https://figshare.com/articles/dataset/VEnron2/47980
 - Amounts are stored as floating point, as Excel does. Use NUMERIC in an app database.
 - One box is one process. It suits one company's data, not thousands of users writing at once.
 - Whole files are read into memory, up to 100 MB each.
+
+## Licence
+
+[MIT](LICENSE)
