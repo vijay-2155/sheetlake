@@ -1,5 +1,6 @@
 """Find every table in a sheet. Nothing is dropped silently: each unused row is returned with a reason."""
 import re
+from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import time, timedelta
@@ -7,13 +8,16 @@ from statistics import median
 
 from python_calamine import CalamineWorkbook
 
-from .columns import SHORT, number, phone
+from .columns import NULLS, SHORT, number, phone
 from .rows import blank, header_scores, is_total, kind, period_header, serial_date
 
 HEADER_MIN = 0.3
 CHECK = 0.65  # below this a table is marked for checking
 SCAN = 60  # rows checked for a header at the top of a block
 UNIT = re.compile(r"\b(?:in|rs\.?|inr|₹)\s*(lakhs?|lacs?|crores?|thousands?|millions?|000s?)\b", re.I)
+COUNT = re.compile(r"(\()?(\d{1,3})(?(1)\)|)")  # 3 or (3)
+HIDDEN = re.compile(r"[^\w\s]{1,3}|\((?:\w|[^\w\s]{1,3})\)|n\.?[ad]\.?", re.I)  # stands for a value that is not given: .. (D) (*) n.a.
+CONTINUED = re.compile(r"\bcont(?:inued|inuation|d|\.)|\bsuite\b", re.I)
 DITTO = {'"', "''", "〃", "-do-"}
 
 
@@ -109,9 +113,15 @@ def _profile(grid, rows, cols):
     return out
 
 
+def _hidden(v):
+    return kind(v) == "T" and (v.strip().lower() in NULLS or bool(HIDDEN.fullmatch(v.strip())))
+
+
 def _fit(grid, rows, cols, profile):
-    """How well rows match a table's columns: average share of the column that has the same cell kind."""
-    scores = [profile[i][0].get(kind(grid[r][c]), 0) if profile[i] else 0 for r in rows for i, c in enumerate(cols) if grid[r][c] is not None]
+    """How well rows match a table's columns: average share of the column that has the same cell kind. A mark for a hidden number says nothing."""
+    amounts = {i for i, p in enumerate(profile) if p and p[0].get("N", 0) >= 0.5}
+    scores = [profile[i][0].get(kind(v), 0) if profile[i] else 0 for r in rows for i, c in enumerate(cols)
+              if (v := grid[r][c]) is not None and not (i in amounts and _hidden(v))]
     return sum(scores) / len(scores) if scores else 0
 
 
@@ -184,8 +194,11 @@ def find_tables(grid, merges, model):
     if not grid or not any(v is not None for r in grid for v in r):
         return tables, skipped
     for cols in _column_blocks(grid):
-        numbers = [i for i, r in enumerate(grid) if any(r[c] is not None for c in cols)]
-        _block(grid, merges, model, cols, numbers, tables, skipped)
+        numbers, heading = [i for i, r in enumerate(grid) if any(r[c] is not None for c in cols)], None
+        while numbers:
+            numbers, counted = _uncount(grid, cols, numbers, skipped)
+            numbers, heading = _block(grid, merges, model, cols, numbers, counted or heading, tables, skipped)
+    _same_heading(grid, tables)
     for t in tables:
         if notes := _merged(grid, merges, t, skipped):
             t.confidence = min(t.confidence, 0.5)
@@ -193,6 +206,41 @@ def find_tables(grid, merges, model):
         if t.header_row is not None:
             _doubt(grid, t)
     return sorted(tables, key=lambda t: (t.rows[0], t.columns[0])), skipped
+
+
+def _uncount(grid, cols, numbers, skipped):
+    """Set aside a line that only counts the columns, (1) (2) (3). The line above it is the heading. Returns the other lines and that heading.
+    Plain 1 2 3 4 could be a record, so then the line below must hold words."""
+    for k in range(1, min(SCAN, len(numbers) - 1)):
+        found = [(c, COUNT.fullmatch(label(grid[numbers[k]][c]))) for c in cols if grid[numbers[k]][c] is not None]
+        if len(found) < 3 or not all(m for _, m in found):
+            continue
+        counts, plain = [int(m[2]) for _, m in found], not all(m[1] for _, m in found)
+        if counts[0] > 2 or any(b - a != 1 for a, b in zip(counts, counts[1:])) or plain and (len(found) < 4 or all(kind(grid[numbers[k + 1]][c]) != "T" for c, _ in found)):
+            continue
+        for h in range(k - 1, max(-1, k - 5), -1):  # lines between them hold only a merged name
+            above = [kind(grid[numbers[h]][c]) for c in cols]
+            if 2 * sum(map(bool, above)) < len(found):
+                if len({grid[numbers[h]][c] for c in cols} - {None}) > 1:
+                    break
+            elif "T" in above:
+                skipped += [(numbers[k], cols, "column numbers under the heading"), *((numbers[i], cols, "extra heading line") for i in range(h + 1, k))]
+                return numbers[:h + 1] + numbers[k + 1:], numbers[h]
+    return numbers, None
+
+
+def _same_heading(grid, tables):
+    """Tables under each other with one heading differ only by the line above them, and their records do not hold it."""
+    groups = {}
+    for t in tables:
+        if t.header_row is not None:
+            groups.setdefault((tuple(t.columns), tuple(t.names)), []).append(t)
+    for group in groups.values():
+        for t in group if len(group) > 1 else []:
+            above = ([v for c in t.columns if (v := grid[r][c]) is not None] for r in range(t.header_row - 1, max(-1, t.header_row - 6), -1))
+            title = next((label(line[0]) for line in above if len(line) == 1 and kind(line[0]) == "T"), None)
+            t.confidence = min(t.confidence, 0.5)
+            t.notes.append(f"{len(group)} tables on this tab have this heading. " + (f'The line above this one says "{title[:80]}". ' if title else "") + "Its records do not say which table they come from.")
 
 
 def _merged(grid, merges, t, skipped):
@@ -242,27 +290,80 @@ def _doubt(grid, t):
         t.notes.append("Most columns mix text, numbers and dates: the sheet may be sideways, with one record per column.")
 
 
-def _block(grid, merges, model, cols, numbers, tables, skipped):
+def _next_table(rows, starts, head, good):
+    """Another table under this one: after an empty row come its titles, if any, and then a heading. Returns (its first line, its heading if certain) or None."""
+    single = [sum(v is not None for v in r) == 1 and any(kind(v) == "T" for v in r) for r in rows]
+
+    def words(k):
+        return k + 1 < len(rows) and not any(kind(v) in ("N", "D") for v in rows[k]) and sum(v is not None and not _hidden(v) for v in rows[k]) >= 2
+
+    def over_numbers(k):
+        """Words in columns that hold numbers both above and below them."""
+        if not words(k):
+            return False
+        near = [rows[max(head + 1, k - 30):k], rows[k + 1:k + 8]]
+        return sum(v is not None and all(2 * sum(kind(r[c]) == "N" for r in part) > sum(r[c] is not None for r in part) for part in near) for c, v in enumerate(rows[k])) >= 2
+
+    begin = None
+    for k, end in zip(starts, starts[1:] + [len(rows)]):
+        if k <= head + 1:
+            continue
+        j = next((i for i in range(k, end) if not single[i]), end)
+        if j == end:  # only titles or notes: they go with the heading that follows, if one does
+            begin = k if begin is None else begin
+            continue
+        first, begin = k if begin is None else begin, None
+        if j - k > 4 or first == head + 1:
+            continue
+        again = next((j + d for d in range(min(3, head + 1)) if j + d + 1 < len(rows) and rows[j:j + d + 1] == rows[head - d:head + 1]), None)  # with the same heading lines above it
+        if again is not None:  # a long list repeats its heading on each page: that is a new table only under a new title
+            old = {label(v) for r in rows[:head] for v in r if v is not None}
+            titles = [label(v) for i in range(first, j) for v in rows[i] if v is not None]
+            if any(t not in old for t in titles) and not any(CONTINUED.search(t) for t in titles):
+                return first, again
+        elif first - head <= 2:  # one line under a heading is hardly a table: it may be a part of the heading
+            continue
+        elif over_numbers(j):
+            while words(j + 1):  # the last of several heading lines names the columns
+                j += 1
+            return first, j
+        elif end - j >= 2 and good(j, 0.6):
+            return first, None
+    return None
+
+
+def _block(grid, merges, model, cols, numbers, heading, tables, skipped):
+    """Reads the first table of these lines. heading: its sheet row, if known. Returns the lines of the next table and its heading."""
     rows = [[grid[i][c] for c in cols] for i in numbers]
     starts = [k for k in range(1, len(numbers)) if numbers[k] - numbers[k - 1] > 1]
-    picks = sorted(set(range(min(SCAN, len(rows)))) | {k + d for k in starts for d in (0, 1) if k + d < len(rows)})
-    scores = header_scores(model, rows, numbers, picks)
     width = [sum(v is not None for v in r) for r in rows]
+    firsts = [next((j for j in range(k, min(k + 5, len(rows))) if width[j] > 1), k) for k in starts]  # after the titles
+    later = sorted({*starts, *firsts})
+    scores = header_scores(model, rows, numbers, sorted({*range(min(SCAN, len(rows)))} | {k + d for k in later if k <= SCAN for d in (0, 1) if k + d < len(rows)}))
+
+    def score(k):
+        if k not in scores and (at := bisect_left(later, k)) < len(later) and later[at] == k:  # some at a time: the next table is often near
+            scores.update(header_scores(model, rows, numbers, sorted({j + d for j in later[at:at + 100] for d in (0, 1) if j + d < len(rows)})))
+        return scores.get(k, 0.0)
 
     def good(k, need=HEADER_MIN):
-        return scores.get(k, 0) >= need and width[k] >= min(2, len(cols)) and k + 1 < len(rows)
+        return k + 1 < len(rows) and width[k] >= min(2, len(cols)) and score(k) >= need
 
-    head = next((k for k in range(min(SCAN, len(rows))) if good(k)), None)
-    if head is not None and good(head + 1) and scores[head + 1] >= scores[head] and (numbers[head + 1] == numbers[head] + 1 or width[head + 1] > width[head]):
+    head = numbers.index(heading) if heading is not None else next((k for k in range(min(SCAN, len(rows))) if good(k)), None)
+    if heading is None and head is not None and good(head + 1) and scores[head + 1] >= scores[head] and (numbers[head + 1] == numbers[head] + 1 or width[head + 1] > width[head]):
         head += 1  # two-level header, or a line above it: the lower row names the columns
     skipped += [(numbers[k], cols, "above the table") for k in range(head or 0)]
     if head is None and len(rows) == 1:
         skipped += [(n, cols, "a single line, not a table") for n in numbers]
-        return
+        return [], None
     if head is None:
         _add(grid, cols, None, 0.0, [None] * len(cols), numbers, ["No header row found. Name the columns by hand."], tables, skipped)
-        return
+        return [], None
 
+    rest, heading = [], None
+    if under := _next_table(rows, starts, head, good):
+        rest, heading = numbers[under[0]:], None if under[1] is None else numbers[under[1]]
+        numbers, rows, starts = numbers[:under[0]], rows[:under[0]], [k for k in starts if k < under[0]]
     names = _names(grid, numbers[head], cols, merges)
     edges = [head + 1] + [k for k in starts if k > head + 1] + [len(rows)]
     segments = [list(range(a, b)) for a, b in zip(edges, edges[1:]) if a < b]
@@ -274,21 +375,17 @@ def _block(grid, merges, model, cols, numbers, tables, skipped):
         body = _profile(grid, [numbers[k] for k in big], cols)
         filled = [i for i, p in enumerate(body) if p and p[2] >= 0.5]
         early = segments[:segments.index(big)]
-        if all(len(s) <= 4 and _fit(grid, [numbers[k] for k in s], cols, body) < 0.6 for s in early) and sum(bool(names[i]) for i in filled) >= 0.6 * len(filled):
+        if all(len(s) <= 4 and not any(kind(v) == "N" and not 1900 <= v <= 2100 for k in s for v in rows[k]) and _fit(grid, [numbers[k] for k in s], cols, body) < 0.6 for s in early) and sum(bool(names[i]) for i in filled) >= 0.6 * len(filled):
             skipped += [(numbers[k], cols, "extra heading line") for s in early for k in s]
             segments, main, profile = segments[len(early):], big, body
             again = {n for n, k in Counter(names).items() if n and k > 1}  # "Estimated", "Estimated": the lines below tell them apart
             names = [" ".join([n, *(label(rows[k][i]) for s in early for k in s if kind(rows[k][i]) == "T")]) if n in again else n for i, n in enumerate(names)]
     usual = median(width[k] for k in main)
-    table = _new(numbers[head], float(scores[head]), names)
-    for s, seg in enumerate(segments):
+    table = _new(numbers[head], float(score(head)), names)
+    for seg in segments:
         lines = [numbers[k] for k in seg]
-        own_header = seg is not main and len(seg) >= 2 and good(seg[0], 0.6) and [v for v in rows[seg[0]] if v] != [v for v in rows[head] if v]
-        if own_header and segments.index(main) < s:
-            _add(grid, cols, *table, tables, skipped)
-            return _block(grid, merges, model, cols, numbers[seg[0]:], tables, skipped)
         fill = median(width[k] for k in seg)
-        if seg is main or all(is_total(rows[k]) for k in seg) or (_fit(grid, lines, cols, profile) >= 0.6 and fill >= 0.3 * usual):
+        if seg is main or lines[0] == numbers[head] + 1 or all(is_total(rows[k]) for k in seg) or (_fit(grid, lines, cols, profile) >= 0.6 and fill >= 0.3 * usual):
             table[3].extend(lines)
         elif (count := sum(not is_total(rows[k]) for k in seg)) >= 5 and fill == 2:
             _add(grid, cols, None, 0.5, [None] * len(cols), lines, [f"A separate small list under the main table (rows {lines[0] + 1}-{lines[-1] + 1}) with no header."], tables, skipped)
@@ -300,6 +397,7 @@ def _block(grid, merges, model, cols, numbers, tables, skipped):
         else:
             skipped += [(n, cols, "total row" if is_total([v for v in rows[k] if v is not None]) else "loose cells outside the table") for n, k in zip(lines, seg)]
     _add(grid, cols, *table, tables, skipped)
+    return rest, heading
 
 
 def _sum_rows(grid, cols, lines):

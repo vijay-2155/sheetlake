@@ -24,6 +24,7 @@ uv run pytest
 uv run python eval/corpus.py FOLDER 900        # any folder of Excel files: no crash, no lost or changed cell
 uv run python eval/versions.py FOLDER 100 4    # VEnron2: are known versions of real files followed?
 uv run python eval/chaos.py 40                 # kills a real server mid-write, with many writers and damaged files
+uv run python eval/understand.py FOLDER         # StatSheets: are tables and headings found where people marked them?
 uv run python eval/check.py FOLDER LABELS.json # heading rows against your own answers: {"file.xlsx|Sheet": 5}
 ```
 

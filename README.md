@@ -243,12 +243,23 @@ How the engine finds tables, types and versions is explained in [docs/how-it-wor
 
 Still stuck? [Open an issue](https://github.com/vijay-2155/sheetlake/issues). **Do not attach a real company's Excel file.** Make a small one with invented data that shows the same problem.
 
+## How well it reads real files
+
+| Tested on | Result |
+|---|---|
+| 1,477 public Excel files from governments, aid agencies, researchers and statistics offices | None crashed, 7 could not be opened, no cell lost |
+| 739 files that are versions of each other | No row missing, no wrong value. 87% of the returning tables were joined to their earlier version |
+| 639 tables that people marked by hand, on hard statistics sheets | 515 (81%) right, 86 (13%) wrong but marked for checking, 38 (6%) wrong and not marked |
+
+So it does not lose your data, but it does not always understand a sheet. Check the tables it marks, and compare the totals. [How it was tested](docs/how-it-works.md#how-it-was-tested)
+
 ## Known limits
 
 - This is an early version. Test it on copies of your files before you depend on it.
 - Forms laid out for printing, and sheets where date columns roll forward in each version, are not followed well.
 - Headings made only of plain numbers are often missed or marked as unsure.
-- Two tables stacked with no empty row between them are read as one, and this is not marked.
+- Tables stacked on one tab are told apart by an empty row and a new heading or title. Without these they are read as one, and this is not marked.
+- Stacked tables with the same heading become one dataset, and its records do not hold the title above their table. This is marked.
 - Merged cells: text and dates are filled down to every row they cover. A merged number stays on its first row and is marked for checking. `.xlsb` files do not tell us which cells are merged.
 - Several tabs: tabs that look like one list, a summary, dropdown choices or forms are put to you as a question. They are recognised within one file, not across files. Forms, with one person per tab, are not turned into records.
 - Amounts such as `5 lakh` and `2 crore` are read as numbers. `10k`, `1.5L`, `2 Cr` and headings such as "Rs in lakhs" are marked, not converted.

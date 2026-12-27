@@ -237,3 +237,39 @@ def test_merged_headings_on_three_levels(tmp_path, model):
     rows += [[f"Person {i}", *(i * 100 + k for k in range(8))] for i in range(1, 9)]
     t, got, _ = read(tmp_path / "a.xlsx", model, rows, "A1:A3", "B1:E1", "F1:I1", "B2:C2", "D2:E2", "F2:G2", "H2:I2")
     assert t.names == ["Name", *(f"{y} {m} {k}" for y in (2024, 2025) for m in ("Jan", "Feb") for k in ("Plan", "Done"))] and len(got) == 8
+
+
+def test_a_line_that_counts_the_columns_is_not_the_table(model):
+    head, body = ["Country", "Mining", "Food", "Chemicals", "Metals"], [[f"Country {i}", i * 1.5, "(D)" if i % 3 else i * 7.5, "(D)", i * 11.5] for i in range(1, 31)]
+    gaps = [r for i, row in enumerate(body) for r in ([row] if i % 6 else [[None] * 5, row])]
+    tables, skipped = find_tables([head, [None, "(1)", "(2)", "(3)", "(4)"], *gaps], [], model)
+    assert [(t.header_row, len(t.rows)) for t in tables] == [(0, 30)] and tables[0].names == head
+    assert (1, "column numbers under the heading") in [(r, why) for r, _, why in skipped]
+    # 1 2 3 4 can also be a record
+    (t,), _ = find_tables([["Block", "Floor", "Flat", "Rooms"], [1, 2, 3, 4], *([i, i % 5, i * 2, 3] for i in range(2, 20))], [], model)
+    assert len(t.rows) == 19
+
+
+def test_tables_under_each_other(model):
+    head, none = ["Age", "Employed", "Looking for work", "Retired"], [None] * 4
+    part = lambda n: [[f"Group {i}", i * n, i * n + 5, i * 3] for i in range(1, 7)]
+    title = lambda text: [text, None, None, None]
+    tables, _ = find_tables([title("Born abroad"), head, *part(10), none, title("Born here"), none, head, *part(70)], [], model)
+    assert [(t.header_row, len(t.rows)) for t in tables] == [(1, 6), (11, 6)]
+    assert all(t.confidence < CHECK for t in tables) and any("Born here" in n for n in tables[1].notes)  # the records cannot tell the two apart
+
+    for again in ([], [title("Born abroad")], [title("Born abroad (continued)")]):  # one long list, printed on two pages
+        (t,), _ = find_tables([title("Born abroad"), head, *part(10), none, *again, head, *part(70)], [], model)
+        assert len([r for r in t.rows if r > 8 + len(again)]) == 6
+
+    other = ["Town", "Shops", "Schools", "Parks"]
+    tables, _ = find_tables([title("People"), head, *part(10), none, title("Places"), title("in 2025"), other, *part(3)], [], model)
+    assert [(t.names, len(t.rows)) for t in tables] == [(head, 6), (other, 6)]
+
+    (t,), _ = find_tables([head, *part(10), none, title("Born here"), head], [], model)  # the last heading has no rows
+    assert t.rows[:6] == [1, 2, 3, 4, 5, 6]
+
+    # an empty line after every record: a record of words is not a heading
+    spaced = [r for i in range(20) for r in ([f"17-{i:04}-50", f"Station {i % 7}", "Hunt" if i % 4 else 5095037 + i], [None] * 3)]
+    (t,), _ = find_tables([["Station no", "Location", "Contract"], *spaced], [], model)
+    assert len(t.rows) == 20
