@@ -79,14 +79,20 @@ def plain(v):
 
 def saved_date(data, name):
     """When the workbook was last saved, as written inside the file."""
-    if not zipfile.is_zipfile(io.BytesIO(data)):
+    if name.lower().endswith(".xls") or not zipfile.is_zipfile(io.BytesIO(data)):  # an old .xls is no zip, but can hold one
         return None
-    with zipfile.ZipFile(io.BytesIO(data)) as z:
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except Exception as e:  # damage gives many kinds of error. Its size is unknown too, so it must not reach the reader
+        raise LakeError(422, "the file is damaged. Open it in Excel, save it again and send that copy.") from e
+    with z:
         if sum(i.file_size for i in z.infolist()) > MAX_UNPACKED:
             raise LakeError(413, f"{name} unpacks to more than {MAX_UNPACKED >> 30} GB.")
-        core = z.read("docProps/core.xml").decode("utf-8", "replace") if "docProps/core.xml" in z.namelist() else ""
-    m = re.search(r"<dcterms:modified[^>]*>(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)", core)
-    return datetime.fromisoformat(m[1]) if m else None
+        try:
+            core = z.read("docProps/core.xml").decode("utf-8", "replace")
+            return datetime.fromisoformat(re.search(r"<dcterms:modified[^>]*>(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)", core)[1])
+        except Exception:  # no date inside, or only that part is damaged: the sheets can still be read
+            return None
 
 
 def named(fields):
@@ -193,17 +199,22 @@ class Lake:
         file_id = hashlib.sha256(data).hexdigest()
         if old := self.rows("SELECT name, summary FROM files WHERE file_id = ? AND status = 'loaded'", [file_id]):
             return dict(file_id=file_id, name=old[0]["name"], already_loaded=True, tables=[])
+        saved = damaged = None
         try:
             saved = saved_date(data, name)  # also refuses a file that unpacks too big
-            modified = now() if newest_wins else modified or saved or now()
-        except (zipfile.BadZipFile, KeyError):
-            modified = now()
+        except LakeError as e:
+            if e.status != 422:
+                raise
+            damaged = e
+        modified = now() if newest_wins else modified or saved or now()
         original = self.folder / "files" / f"{file_id}{ending}"
         part = original.with_name(original.name + f".{uuid.uuid4().hex}.part")
         part.write_bytes(data)
         part.replace(original)  # the original is safe on disk before anything is read from it
         entry = dict(file_id=file_id, name=name, bytes=len(data), modified=modified, added_at=now(), added_by=actor)
         try:
+            if damaged:
+                raise damaged
             found = [(sheet, grid, *self._find(sheet, grid, merges)) for sheet, grid, merges in read_workbook(original)]
             with self._transaction():
                 if self.rows("SELECT 1 FROM files WHERE file_id = ? AND status = 'loaded'", [file_id]):

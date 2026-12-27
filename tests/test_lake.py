@@ -1,4 +1,5 @@
 import io
+import zipfile
 from datetime import datetime, timedelta
 
 import openpyxl
@@ -6,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from sheetlake.api import make_app
-from sheetlake.lake import Lake, LakeError, now
+from sheetlake.lake import Lake, LakeError, now, saved_date
 from sheetlake.rows import train
 
 HEAD = ["S No", "Date", "Customer", "Mobile No", "Amount", "Bank"]
@@ -122,6 +123,23 @@ def test_checks_and_failed_files(lake):
     with pytest.raises(LakeError):
         lake.add_file("bad.xlsx", b"nonsense")
     assert [f["status"] for f in lake.files()] == ["loaded", "failed"] and lake.records("payments")["total"] == 10
+
+
+def test_a_damaged_file_is_refused_with_a_reason_unless_only_its_date_is_lost(lake):
+    good = book([row(i) for i in range(1, 11)])
+    with zipfile.ZipFile(io.BytesIO(good)) as z:
+        core, index = z.getinfo("docProps/core.xml"), z.start_dir
+    dateless, unreadable = bytearray(good), bytearray(good)
+    start = core.header_offset + 30 + len(core.filename)
+    dateless[start:start + 20] = b"\xff" * 20
+    unreadable[index + 6] = 99  # "needs zip version 9.9": Python cannot open it, so nobody knows how big it unpacks
+    for preview in (True, False):
+        with pytest.raises(LakeError) as e:
+            lake.add_file("b.xlsx", bytes(unreadable), preview=preview)
+        assert e.value.status == 422 and "damaged" in str(e.value)
+    assert [f["status"] for f in lake.files()] == ["failed"]  # people see it in GET /issues
+    assert saved_date(good, "a.xlsx") and saved_date(bytes(dateless), "a.xlsx") is None and saved_date(bytes(unreadable), "old.xls") is None
+    assert lake.add_file("a.xlsx", bytes(dateless), modified=OLD)["tables"][0]["new"] == 10
 
 
 def test_different_sheets_stay_apart_and_data_survives_restart(tmp_path, model):
