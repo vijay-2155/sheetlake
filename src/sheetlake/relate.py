@@ -7,11 +7,14 @@ from rapidfuzz import fuzz
 from sklearn.cluster import AgglomerativeClustering
 from sklearn.feature_extraction.text import TfidfVectorizer
 
+from .rows import spaced
+
 SAME_FIELD = 0.6
 # Everyday names for the same thing. Add your own with --aliases.
 ALIASES = {
     "phone": ["mobile", "mobile no", "contact no", "contact number", "phone no", "ph", "ph no", "cell", "telephone"],
-    "customer_name": ["name of the owner", "customer", "client name", "name of the customer", "buyer name"],
+    "customer_name": ["name of the owner", "customer", "client", "client name", "name of the customer", "buyer name"],
+    "amount": ["amt", "amount rs", "amt rs"],
     "email": ["email id", "e mail", "mail id", "email address"],
     "serial_no": ["s no", "sl no", "sr no", "sno", "slno", "serial no"],
     "date_of_birth": ["dob", "birth date"],
@@ -20,7 +23,7 @@ ALIASES = {
 
 def words(name):
     s = re.sub(r"([a-z])([A-Z])", r"\1 \2", name or "").lower()
-    out = re.sub(r"[\W_]+", " ", s).strip()
+    out = re.sub(r"[\s_]+", " ", spaced(s)).strip()
     out = re.sub(r"\b(number|num|nos)\b", "no", out)
     return re.sub(r" \d+$", "", out)  # contact_no_2 is still a contact no
 

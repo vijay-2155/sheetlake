@@ -9,7 +9,9 @@ import numpy as np
 from .rows import is_period, kind, serial_date
 
 NULLS = {"-", "--", "na", "n/a", "nil", "null", "none", "#n/a", "#ref!", "#div/0!", "#value!"}
-NUMBER = re.compile(r"^[-+(]?\s*(?:₹|rs\.?|inr|\$|€|£)?\s*([-+]?(?:\d+|\d{1,3}(?:,\d{2,3})+)(?:\.\d+)?)\s*(?:/-)?\)?$", re.I)
+NUMBER = re.compile(r"^[-+(]?\s*(?:₹|rs\.?|inr|\$|€|£)?\s*([-+]?(?:\d+|\d{1,3}(?:,\d{2,3})*,\d{3})(?:\.\d+)?)\s*(lakhs?|lacs?|crores?)?\s*(?:/-)?\)?$", re.I)
+SHORT = re.compile(r"^\W*\d[\d.,]*\s*(k|l|m|cr|mn)\.?$", re.I)  # could be 10,000 or 10 kg, 5 lakh or 5 litres, crore or credit
+LIST = re.compile(r"^\W*\d+(?:\s*,\s*\d+)+\W*$")
 DATE = re.compile(r"^(\d{1,4})[./-]+(\d{1,2})[./-]+(\d{1,4})$")
 TEXT_DATE = re.compile(r"^(\d{1,2})[\s-]+([a-z]{3})[a-z]*[\s,-]+(\d{4}|\d{2})$", re.I)
 MONTHS = {m: i for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
@@ -35,6 +37,8 @@ def number(v):
     if not m or re.match(r"^0\d", m[1]):  # 00123 is a code, not a number
         return None
     n = float(m[1].replace(",", ""))
+    if m[2]:
+        n = round(n * (10**7 if m[2][0] in "cC" else 10**5), 2)
     return -n if str(v).strip().startswith(("(", "-")) and n > 0 else n
 
 
@@ -88,6 +92,10 @@ def infer(values):
     mostly_dates = sum(kind(v) == "D" for _, v in present) > len(present) / 2
     tests = [("phone", phone), ("date", lambda v: day((serial_date(v) if mostly_dates else None) or v, month_first)), ("number", number),
              ("email", lambda v: clean(v).lower() if EMAIL.match(clean(v)) else None), ("boolean", lambda v: BOOL.get(clean(v).lower()))]
+    commas = [v for _, v in present if kind(v) == "T" and LIST.match(str(v))]
+    broken = sum(number(v) is None for v in commas)
+    if broken >= 2 and broken * 3 >= len(commas):  # "60,61" is two plots, so "125,126" beside it is not 125126
+        tests = [t for t in tests if t[0] != "number"]
     for name, parse in tests:
         done = [(i, parse(v)) for i, v in present]
         hits = sum(p is not None for _, p in done)

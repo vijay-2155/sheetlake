@@ -44,6 +44,10 @@ CREATE SCHEMA IF NOT EXISTS data;
 """
 
 
+class Rehearsed(Exception):
+    """Ends a preview: everything is undone and the result handed back."""
+
+
 class LakeError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
@@ -88,6 +92,11 @@ def saved_date(data, name):
 def named(fields):
     """Fields that have a real name. Unnamed columns (column_ab) sit in different places in each file."""
     return {f for f in fields if not re.fullmatch(r"column_[a-z]{1,3}(_\d+)?", f)}
+
+
+def undated(sheet):
+    """A tab name without its dates: "Expenses up to 30NOV" is next month's "Expenses up to 31st dec"."""
+    return re.sub(r"\d+(st|nd|rd|th)?|(?<![a-z])(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b", " ", sheet.lower().replace("_", " ")).strip()
 
 
 def widen(a, b):
@@ -173,7 +182,8 @@ class Lake:
 
     # ---------- Excel in ----------
 
-    def add_file(self, name, data, actor="unknown", modified=None):
+    def add_file(self, name, data, actor="unknown", modified=None, preview=False, newest_wins=False):
+        """preview: say what would happen and keep nothing. newest_wins: settle this file's questions in its favour (see _settle_file)."""
         name = re.sub(r"[\x00-\x1f]", "", name.replace("\\", "/").split("/")[-1])[:200]
         ending = Path(name).suffix.lower()
         if ending not in TYPES:
@@ -184,7 +194,8 @@ class Lake:
         if old := self.rows("SELECT name, summary FROM files WHERE file_id = ? AND status = 'loaded'", [file_id]):
             return dict(file_id=file_id, name=old[0]["name"], already_loaded=True, tables=[])
         try:
-            modified = modified or saved_date(data, name) or now()
+            saved = saved_date(data, name)  # also refuses a file that unpacks too big
+            modified = now() if newest_wins else modified or saved or now()
         except (zipfile.BadZipFile, KeyError):
             modified = now()
         original = self.folder / "files" / f"{file_id}{ending}"
@@ -202,20 +213,54 @@ class Lake:
                 for sheet, grid, tables, skipped in found:
                     self._bulk("set_aside", [dict(file_id=file_id, sheet=sheet, row=r + 1, reason=why, cells={letter(c): clean(grid[r][c]) for c in cols if grid[r][c] is not None})
                                              for r, cols, why in skipped])
-                    summary += [self._load(entry, sheet, grid, t, used) for t in tables]
-                self._after_file(used, entry, summary)
+                    summary += [self._load(entry, sheet, grid, t, used, totals=[r for r, _, why in skipped if why.startswith("total row")]) for t in tables]
+                self._after_file(used, entry, summary, newest_wins)
+                if newest_wins:
+                    self._settle_file(entry, summary)
                 self._bulk("files", [entry | dict(status="loaded", summary=summary)])
+                if preview:
+                    raise Rehearsed({d: self._all(d) for d in used})
+        except Rehearsed as done:
+            if not self.rows("SELECT 1 FROM files WHERE file_id = ?", [file_id]):
+                original.unlink(missing_ok=True)
+            return dict(file_id=file_id, name=name, already_loaded=False, tables=summary, records=done.args[0])
         except Exception as e:
+            if preview:
+                if not self.rows("SELECT 1 FROM files WHERE file_id = ?", [file_id]):
+                    original.unlink(missing_ok=True)
+                raise LakeError(422, f"{name} could not be loaded: {e}") from e
             with self._transaction():
                 self.con.execute("DELETE FROM files WHERE file_id = ?", [file_id])
                 self._bulk("files", [entry | dict(status="failed", summary={"error": str(e)[:500]})])
             raise LakeError(422, f"{name} could not be loaded: {e}") from e
         return dict(file_id=file_id, name=name, already_loaded=False, tables=summary)
 
-    def _after_file(self, used, file, summary):
+    def _all(self, dataset):
+        return [self._shown(r | dict(data=json.loads(r["data"]))) for r in self.rows("SELECT * FROM records WHERE dataset = ? AND NOT deleted ORDER BY created_at, excel_row, lake_id", [dataset])]
+
+    def _settle_file(self, file, summary):
+        """The people who keep the workbook sent it, so it is right: its values win, rows it no longer has are deleted, and so are rows
+        below its total line. A row deleted this way comes back when a later file has it again. Two equal rows are both kept."""
+        actor, below = file["added_by"], {(t["dataset"], t["sheet"], r) for t in summary for r in t["below_total"]}
+        for c in self.rows("SELECT id, field, excel_value FROM conflicts WHERE file_id = ? AND resolved_at IS NULL ORDER BY field = '_row'", [file["file_id"]]):
+            twin = c["field"] == "_row" and json.loads(c["excel_value"]) == "same as another record"
+            self._settle(c["id"], "app" if twin else "excel", actor)
+        put_aside = {r["lake_id"] for r in self.rows("SELECT lake_id FROM conflicts WHERE field = '_row' AND kept = 'excel'")}
+        for s in self.rows("SELECT r.*, s.sheet, s.row FROM sightings s JOIN records r USING (lake_id) WHERE s.file_id = ?", [file["file_id"]]):
+            if (s["dataset"], s["sheet"], s["row"]) in below:
+                if not s["deleted"]:
+                    ask = self._ask(s["lake_id"], s["dataset"], "below the total line", file, now())
+                    self._bulk("conflicts", [ask])
+                    self._settle(ask["id"], "excel", actor)
+            elif s["deleted"] and s["lake_id"] in put_aside:
+                self._flag(s, False, actor, "restore")
+        self.con.execute("""UPDATE conflicts c SET resolved_at = ?, resolved_by = ?, kept = 'excel' FROM records r WHERE r.lake_id = c.lake_id AND c.field = '_row' AND c.resolved_at IS NULL
+            AND (r.deleted OR r.lake_id IN (SELECT lake_id FROM sightings WHERE file_id = ?))""", [now(), actor, file["file_id"]])  # older questions this file has answered
+
+    def _after_file(self, used, file, summary, ask_again=False):
         """Look for missing rows after every tab, because a sheet may have been split over several."""
         for dataset, ids in used.items():
-            asked = self._missing(dataset, file, ids)
+            asked = self._missing(dataset, file, ids, ask_again)
             self._bulk("conflicts", asked)
             next(s for s in summary if s["dataset"] == dataset)["conflicts"] += len(asked)
 
@@ -232,12 +277,29 @@ class Lake:
                     aside += skipped
                     grid = [[None if c in set(hit[1]) else v for c, v in enumerate(r)] for r in grid]
         tables, skipped = find_tables(grid, merges, self.model)
+        for rule in rules:
+            for t in [t for t in tables if rule["kind"] == "aside" and sheet in rule["sheets"] and self._has(t.names, rule["labels"])]:
+                tables.remove(t)
+                skipped += [(r, t.columns, "set aside before: not records") for r in ([] if t.header_row is None else [t.header_row]) + t.rows]
         for t in tables:
             for rule in rules:
                 if rule["kind"] == "names" and t.header_row is None and sheet in rule["sheets"] and set(t.columns) <= set(rule["columns"]):
                     t.names = [rule["names"].get(str(c), n) for c, n in zip(t.columns, t.names)]
                     t.confidence = 1.0
         return fixed + tables, aside + skipped
+
+    @staticmethod
+    def _has(names, labels):
+        return bool(labels) and len({slug(n) for n in names if n} & set(labels)) >= 0.9 * len(labels)
+
+    def tab_fields(self):
+        """Datasets made of several tabs, with the field that holds the tab's name."""
+        return {r["dataset"]: json.loads(r["names"])["field"] for r in self.rows("SELECT dataset, names FROM rules WHERE kind = 'tab'")}
+
+    def _other_tabs(self, dataset, field, sheet):
+        """Records of the other tabs. Equal rows of two branches are two records. A tab that is not known yet may be a renamed one, so then nothing is ruled out."""
+        tabs = {r["lake_id"]: json.loads(r["base"]).get(field) for r in self.rows("SELECT lake_id, coalesce(excel, data) AS base FROM records WHERE dataset = ?", [dataset])} if field else {}
+        return {i for i, t in tabs.items() if t not in (None, sheet.strip())} if sheet.strip() in tabs.values() else set()
 
     @staticmethod
     def _match_labels(grid, labels):
@@ -248,11 +310,10 @@ class Lake:
                 return n, list(range(at[0], at[-1] + 1))
         return None
 
-    def _load(self, file, sheet, grid, t, used, home=None):
+    def _load(self, file, sheet, grid, t, used, home=None, totals=()):
         """used: per dataset, the records that this file has already filled from another table or tab. home: the dataset it must go to."""
         for rule in self.rows("SELECT * FROM rules WHERE kind = 'join'") if home is None else []:
-            mine, labels = {slug(n) for n in t.names if n}, set(json.loads(rule["labels"]))
-            if sheet in json.loads(rule["sheets"]) and labels and len(mine & labels) >= 0.9 * len(labels):
+            if sheet in json.loads(rule["sheets"]) and self._has(t.names, json.loads(rule["labels"])):
                 home, renamed = rule["dataset"], json.loads(rule["names"])
                 t.names = [renamed.get(slug(n), n) if n else n for n in t.names]
         names, cols, rescued = typed(grid, t)
@@ -272,6 +333,13 @@ class Lake:
         real = {n for n, original in zip(names, t.names) if original}
         name, overlap, keys, copy = self._home(sheet, real, set(names), loose, incoming, used, home)
         check = t.confidence < CHECK
+        field = self.tab_fields().get(name)
+        field = None if field in names else field
+        apart = self._other_tabs(name, field, sheet)
+        if field:
+            types[field] = "text"
+            for _, row in incoming:
+                row[field] = sheet.strip()
         if name is None:
             base = slug(sheet) if not UNNAMED_TAB.fullmatch(sheet.strip()) else slug(f"{slug(Path(file['name']).stem)[:30]}_{slug(sheet)}")
             taken = {d["name"] for d in self.rows("SELECT name FROM datasets")}
@@ -284,16 +352,18 @@ class Lake:
             for n, kind in types.items():
                 fields[n] = widen(fields.get(n, kind), kind)
             self.con.execute("UPDATE datasets SET fields = ?, spread = ?, sheets = ? WHERE name = ?", [json.dumps(fields, ensure_ascii=False), json.dumps(sorted({*known["spread"], *(names[i] for i in (spread[0] if spread else []))}), ensure_ascii=False), json.dumps(sorted({*known["sheets"], sheet}), ensure_ascii=False), name])
-        result = self._merge(name, file, sheet, incoming, keys or sorted((real or set(names)) - loose or set(names)), overlap, set() if copy else used[name], used[name])
+        result = self._merge(name, file, sheet, incoming, keys or sorted((real or set(names)) - loose or set(names)), overlap, set() if copy else used[name] | apart, used[name], names)
+        last = max((r for r in totals if t.rows[0] < r <= t.rows[-1] + 3), default=None)  # its total line may stand just under it
         self._view(name, fields)
         self._bulk("places", [dict(dataset=name, file_id=file["file_id"], sheet=sheet, header_row=None if t.header_row is None else t.header_row + 1, first_row=t.rows[0] + 1, last_row=t.rows[-1] + 1, columns=t.columns, names=names)])
-        return dict(dataset=name, sheet=sheet, rows=len(incoming), needs_check=check, repeats_a_tab=copy, notes=t.notes, **result)
+        return dict(dataset=name, sheet=sheet, rows=len(incoming), needs_check=check, repeats_a_tab=copy, notes=t.notes, **result,
+                    total=None if last is None else dict(row=last + 1, values=json.loads(dumps({n: grid[last][c] for n, c in zip(names, t.columns) if grid[last][c] is not None}))),
+                    below_total=[] if last is None else [r + 1 for r in t.rows if r > last])
 
     def _home(self, sheet, real, names, loose, incoming, used, home=None):
         """The dataset this table belongs to: same columns, and either mostly the same rows or a matching sheet name.
         Returns its name, the share of rows in common, the columns to match rows on, and whether it only repeats a tab of the same file."""
-        best, best_score = (None, 0.0, None, False), 0.0
-        plain_name = lambda s: re.sub(r"\d+(st|nd|rd|th)?|\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b", " ", s.lower().replace("_", " ")).strip()
+        best, best_score, tab_fields = (None, 0.0, None, False), 0.0, self.tab_fields()
         for d in self.rows("SELECT name, fields, spread, sheets FROM datasets WHERE ? IS NULL OR name = ?", [home, home]):
             fields = set(json.loads(d["fields"]))
             if home:
@@ -302,17 +372,19 @@ class Lake:
                 continue
             mine, theirs = (real, named(fields) - set(json.loads(d["spread"]))) if real else (names, fields)
             shared = mine & theirs
-            if len(shared) < 3 or len(shared) / min(len(mine), len(theirs)) < 0.7:
+            if not shared or not home and (len(shared) < 3 or len(shared) / min(len(mine), len(theirs)) < 0.7):
                 continue
             keys = sorted(shared - loose) or sorted(shared)
             new = [row for _, row in incoming]
             known = [(r["lake_id"], json.loads(r["base"])) for r in self.rows("SELECT lake_id, coalesce(excel, data) AS base FROM records WHERE dataset = ?", [d["name"]])]
+            apart = self._other_tabs(d["name"], tab_fields.get(d["name"]), sheet)
+            known = [(i, r) for i, r in known if i not in apart]
             old, copy = [r for _, r in known], False
             if d["name"] in used:  # another tab of this file is already here: either this one repeats it, or it must match what is left
-                copy = abs(len(new) - len(old)) <= 0.05 * len(old) and self._overlap(new, old, keys) >= 0.95
+                copy = d["name"] not in tab_fields and abs(len(new) - len(old)) <= 0.05 * len(old) and self._overlap(new, old, keys) >= 0.95
                 old = old if copy else [r for i, r in known if i not in used[d["name"]]]
             overlap, keys = self._agree(new, old, keys)
-            alike = real and fuzz.ratio(plain_name(sheet), plain_name(d["name"])) >= 85
+            alike = real and fuzz.ratio(undated(sheet), undated(d["name"])) >= 85
             if UNNAMED_TAB.fullmatch(sheet.strip()):  # "Sheet1" says nothing, so all the columns must agree
                 alike = mine == theirs and len(mine) >= 4 and sheet in json.loads(d["sheets"])
             score = overlap + 0.3 * (sheet in json.loads(d["sheets"]))  # the tab's own dataset wins over a similar one
@@ -339,7 +411,7 @@ class Lake:
     def _key(row, keys):
         return tuple(plain(row.get(k)) for k in keys)
 
-    def _merge(self, dataset, file, sheet, incoming, keys, overlap, taken, filled):
+    def _merge(self, dataset, file, sheet, incoming, keys, overlap, taken, filled, columns=()):
         """Match rows to known records by what Excel said last time, then apply only real differences."""
         known = [r | {k: json.loads(r[k]) if r[k] else None for k in ("data", "excel", "app_at")}
                  for r in self.rows("SELECT * FROM records WHERE dataset = ? ORDER BY excel_row", [dataset])]
@@ -381,6 +453,8 @@ class Lake:
             if r["excel_at"] and file["modified"] < r["excel_at"]:
                 continue  # an older copy never changes anything
             base = r["excel"] or {}
+            if r["excel_sheet"] and undated(r["excel_sheet"]) == undated(sheet):  # the same tab again: a cell that had a value and is empty now was emptied (or holds something else now, see _rescued)
+                values = {f: None for f in {*columns, "_rescued"} & base.keys() if text(base[f]) is not None} | values
             before, after = {}, {}
             for f, v in values.items():
                 if same(v, base.get(f)) or same(v, r["data"].get(f)):
@@ -408,14 +482,14 @@ class Lake:
         changed = sum(e["action"] == "update" for e in log)
         return dict(new=len(new), changed=changed, already_known=len(pairs) - changed, conflicts=len(conflicts), blocked=blocked)
 
-    def _missing(self, dataset, file, here):
+    def _missing(self, dataset, file, here, ask_again=False):
         """Rows that an older version of the same sheet has and this file does not. A person decides: Excel cannot say why."""
         known = {r["lake_id"]: r for r in self.rows("SELECT lake_id, excel_at, deleted FROM records WHERE dataset = ?", [dataset])}
         sheets = defaultdict(set)
         for s in self.rows("SELECT lake_id, s.file_id, s.sheet FROM sightings s JOIN records USING (lake_id) WHERE dataset = ? AND s.file_id <> ?", [dataset, file["file_id"]]):
             sheets[s["file_id"], s["sheet"]].add(s["lake_id"])
         older = set().union(*(ids for ids in sheets.values() if 2 * len(ids & here) >= len(ids)))
-        asked = {r["lake_id"] for r in self.rows("SELECT lake_id FROM conflicts WHERE dataset = ? AND field = '_row'", [dataset])}
+        asked = {r["lake_id"] for r in self.rows("SELECT lake_id FROM conflicts WHERE dataset = ? AND field = '_row' AND (kept = 'app' OR resolved_at IS NULL AND NOT ?)", [dataset, ask_again])}
         return [self._ask(i, dataset, "not in the newest sheet", file, now()) for i in sorted(older - here - asked) if not known[i]["deleted"] and known[i]["excel_at"] <= file["modified"]]
 
     @staticmethod
@@ -486,6 +560,16 @@ class Lake:
             self.con.execute("UPDATE datasets SET fields = ? WHERE name = ?", [json.dumps(fields, ensure_ascii=False), dataset["name"]])
             self._view(dataset["name"], fields)
         return values
+
+    def add_dataset(self, name):
+        """An empty dataset for records an app sends itself. Asking again changes nothing."""
+        if not name or slug(name) != name:
+            raise LakeError(422, "Dataset names use lower case letters, digits and _.")
+        with self._transaction():
+            if not self.rows("SELECT 1 FROM datasets WHERE name = ?", [name]):
+                self._bulk("datasets", [dict(name=name, fields={}, spread=[], sheets=[], needs_check=False, notes=[], created_at=now())])
+                self._view(name, {})
+        return dict(name=name)
 
     def create(self, dataset, values, actor, lake_id=None):
         """An app may choose the lake_id, so sending the same request again after a network failure adds nothing."""
@@ -617,7 +701,7 @@ class Lake:
 
     @staticmethod
     def _shown(r):
-        return dict(lake_id=r["lake_id"], dataset=r["dataset"], version=r["version"], deleted=r["deleted"], updated_at=r["updated_at"], data=r["data"])
+        return dict(lake_id=r["lake_id"], dataset=r["dataset"], version=r["version"], deleted=r["deleted"], updated_at=r["updated_at"], sheet=r.get("excel_sheet"), row=r.get("excel_row"), data=r["data"])
 
     def get(self, lake_id):
         return self._shown(self._record(lake_id))

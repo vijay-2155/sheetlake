@@ -183,9 +183,12 @@ Send `Authorization: Bearer <key>` with each call, and `X-Actor: <who>` with cha
 | Need | Call |
 |---|---|
 | Add an Excel file | `POST /files?name=jan.xlsx` with the file as the body |
+| See what a file would change, keeping nothing | the same with `&preview=true` |
+| Let the file you send win: its values, and rows it no longer has are deleted (restorable) | the same with `&newest_wins=true` |
 | What is in the lake | `GET /datasets?search=phone` |
 | Read records | `GET /datasets/{name}/records?bank=HDFC&limit=100` |
 | The data as it was | `GET /datasets/{name}/records?as_of=2026-01-31T00:00:00Z` |
+| Make an empty dataset | `PUT /datasets/{name}` |
 | Add, change, delete | `POST /datasets/{name}/records`, `PATCH` or `DELETE /records/{lake_id}` |
 | Undo a delete | `POST /records/{lake_id}/restore` |
 | Who changed what | `GET /records/{lake_id}/history` |
@@ -225,7 +228,8 @@ How the engine finds tables, types and versions is explained in [docs/how-it-wor
 | Port 8080 is in use | Use `-p 127.0.0.1:9090:8080`, and add `--url http://localhost:9090` when loading |
 | A file could not be opened | Password-protected files cannot be read. Save a copy without the password and load that |
 | A table has wrong names or a missing first row | It is probably in `GET /issues`. Fix it there, or ask an agent to. The lake remembers the fix for later files |
-| A total is double what it should be | A total row was read as data, or two versions were not joined. Look at `GET /issues` |
+| One list came out as a dataset per tab | Answer the question about these tabs in `GET /issues`: `{"tab_field": "branch"}` joins them |
+| A total is double what it should be | A total row or a summary tab was read as data, or two versions were not joined. Look at `GET /issues` |
 | Old values won over new ones | Files are ordered by the date saved inside the workbook. Load with `sheetlake-load`, or send `modified=` with the file |
 | `409` when saving a change | Somebody changed the record first. Read it again, then save |
 | A deleted row is needed again | `POST /records/{lake_id}/restore` |
@@ -244,7 +248,13 @@ Still stuck? [Open an issue](https://github.com/vijay-2155/sheetlake/issues). **
 - This is an early version. Test it on copies of your files before you depend on it.
 - Forms laid out for printing, and sheets where date columns roll forward in each version, are not followed well.
 - Headings made only of plain numbers are often missed or marked as unsure.
-- Two tables stacked with no empty row between them are read as one.
+- Two tables stacked with no empty row between them are read as one, and this is not marked.
+- Merged cells: text and dates are filled down to every row they cover. A merged number stays on its first row and is marked for checking. `.xlsb` files do not tell us which cells are merged.
+- Several tabs: tabs that look like one list, a summary, dropdown choices or forms are put to you as a question. They are recognised within one file, not across files. Forms, with one person per tab, are not turned into records.
+- Amounts such as `5 lakh` and `2 crore` are read as numbers. `10k`, `1.5L`, `2 Cr` and headings such as "Rs in lakhs" are marked, not converted.
+- Colours, struck-out text and cell comments are not read, and this is not marked.
+- A section name merged across the table is set aside and marked. Its records do not get the section as a field.
+- A formula that was never calculated, as in some files made by other programs, is read as empty. Open and save the file in Excel first.
 - Loading order can matter: if a combined sheet is loaded before the separate sheets it was made from, they stay one dataset.
 - Erasing cannot reach backups, or apps that already copied the record.
 - Amounts are stored as floating point, as Excel does. Use NUMERIC in your app's database.

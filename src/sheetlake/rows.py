@@ -1,6 +1,7 @@
 """Classify sheet rows as title / header / data / total with a random forest trained on generated messy sheets."""
 import random
 import re
+import unicodedata
 from datetime import date, datetime, timedelta
 
 import numpy as np
@@ -13,6 +14,11 @@ address city state branch department phone mobile contact email amount price rat
 units size area type category status remarks notes details description particulars narration bank mode invoice bill receipt
 order product item start end source gender dob age salary leads spend""".split())
 CLASSES = ["title", "header", "data", "total"]
+
+
+def spaced(s):
+    """Punctuation becomes a space. Vowel signs stay: Python's word characters leave out those of Hindi, Telugu and others, which cuts words apart."""
+    return "".join(c if c.isalnum() or c == "_" or unicodedata.category(c)[0] == "M" else "" if c in "\u200c\u200d" else " " for c in s)
 
 
 def blank(v):

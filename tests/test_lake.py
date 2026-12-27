@@ -229,3 +229,117 @@ def test_a_combined_sheet_split_into_tabs_later_is_not_counted_twice(lake):
     wb.save(out)
     lake.add_file("split.xlsx", out.getvalue(), modified=OLD + timedelta(1))
     assert [d["records"] for d in lake.catalog()] == [40] and lake.conflicts() == []
+
+
+def test_an_app_can_make_its_own_dataset(tmp_path, model):
+    with TestClient(make_app(tmp_path / "lake", KEY, model)) as c:
+        c.headers["Authorization"] = f"Bearer {KEY}"
+        assert c.put("/datasets/monthly_expenses").status_code == c.put("/datasets/monthly_expenses").status_code == 200
+        assert c.get("/datasets/monthly_expenses/records").json() == {"total": 0, "records": []}
+        r = c.post("/datasets/monthly_expenses/records", json={"data": {"month": "2026-12", "amount": "100.50", "note": None}}).json()
+        assert c.post("/datasets/monthly_expenses/records", json={"data": {"month": "2026-12", "amount": "7", "note": "late"}}).status_code == 201
+        assert c.delete(f"/records/{r['lake_id']}").status_code == 204
+        assert [x["data"]["note"] for x in c.get("/datasets/monthly_expenses/records").json()["records"]] == ["late"]
+        assert c.put("/datasets/Not A Name").status_code == 422
+
+
+def month(n, total=True, below=(), **change):
+    """A sheet of n payments, its total line, and anything typed under that line."""
+    rows = [row(i) for i in range(1, n + 1)]
+    for i, r in change.items():
+        rows[int(i[1:]) - 1] = r
+    amounts = [r[4] or 0 for r in rows if r]
+    return book([r for r in rows if r] + ([[None, None, "Total", None, sum(amounts), None]] if total else []) + list(below))
+
+
+def state(lake):
+    tables = [r["name"] for r in lake.rows("SELECT table_name AS name FROM duckdb_tables() WHERE schema_name = 'main' ORDER BY 1")]
+    return {t: sorted(map(str, lake.rows(f"SELECT * FROM {t}"))) for t in tables}, sorted(p.name for p in (lake.folder / "files").iterdir())
+
+
+def test_a_preview_shows_the_result_and_keeps_nothing(lake):
+    lake.add_file("a.xlsx", month(30), "asha", OLD)
+    before = state(lake)
+    seen = lake.add_file("b.xlsx", month(33, _5=row(5, Amount=999), _7=None), "asha", preview=True, newest_wins=True)
+    assert state(lake) == before
+    assert (seen["tables"][0]["new"], seen["tables"][0]["changed"], len(seen["records"]["payments"])) == (3, 1, 32)
+    with pytest.raises(LakeError):
+        lake.add_file("bad.xlsx", b"not excel", "asha", preview=True)
+    assert state(lake) == before
+    lake.add_file("b.xlsx", month(33, _5=row(5, Amount=999), _7=None), "asha", newest_wins=True)
+    assert [r["data"] for r in find(lake)] == [r["data"] for r in seen["records"]["payments"]]
+
+
+def test_the_file_sent_last_wins(lake):
+    lake.add_file("a.xlsx", month(30), "asha", newest_wins=True)
+    five = find(lake, customer="person 5")[0]["lake_id"]
+    lake.edit(five, {"amount": 1}, "app")
+    lake.add_file("b.xlsx", month(30, _5=row(5, Amount=700), _7=None), "asha", newest_wins=True)
+    assert lake.get(five)["data"]["amount"] == 700 and not find(lake, customer="person 7") and not lake.conflicts()
+    lake.add_file("c.xlsx", month(31, _5=row(5, Amount=700)), "asha", newest_wins=True)  # the row is back
+    assert find(lake, customer="person 7") and lake.records("payments")["total"] == 31
+    lake.add_file("d.xlsx", month(31, _5=row(5, Amount=700), _7=None, _8=None), "asha", newest_wins=True)  # and gone again
+    assert lake.records("payments")["total"] == 29
+
+
+def test_an_open_question_is_answered_by_the_next_file(lake):
+    lake.add_file("a.xlsx", month(30), "asha", OLD)
+    lake.add_file("b.xlsx", month(30, _7=None, _8=None), "asha", OLD + timedelta(30))
+    assert len(lake.conflicts()) == 2 and lake.records("payments")["total"] == 30
+    lake.add_file("c.xlsx", month(31, _7=None), "asha", newest_wins=True)
+    assert not lake.conflicts() and not find(lake, customer="person 7") and find(lake, customer="person 8")
+
+
+def test_a_row_deleted_in_the_app_stays_deleted(lake):
+    lake.add_file("a.xlsx", month(30), "asha", newest_wins=True)
+    lake.delete(find(lake, customer="person 5")[0]["lake_id"], "app")
+    lake.add_file("b.xlsx", month(31), "asha", newest_wins=True)
+    assert not find(lake, customer="person 5") and lake.records("payments")["total"] == 30
+
+
+def test_an_emptied_cell_is_emptied_but_another_tab_without_the_value_is_not_a_change(lake):
+    lake.add_file("a.xlsx", month(30), "asha", OLD)
+    lake.add_file("b.xlsx", month(30, _5=row(5, Bank=None)), "asha", newest_wins=True)
+    assert find(lake, customer="person 5")[0]["data"]["bank"] is None
+    lake.add_file("c.xlsx", book([row(i, Bank=None if i == 6 else "HDFC") for i in range(1, 31)], "Payment list"), "asha", newest_wins=True)
+    assert find(lake, customer="person 6")[0]["data"]["bank"] == "HDFC"
+
+
+def test_a_cell_that_cannot_be_read_any_more_does_not_keep_its_old_value(lake):
+    rows = [row(i) for i in range(1, 31)]
+    lake.add_file("a.xlsx", book(rows, "Payments up to 31st marc"), "asha", newest_wins=True)
+    rows[4] = row(5, Date="next week")
+    rows[5] = row(6, Bank=None)
+    lake.add_file("b.xlsx", book(rows, "Payments up to 30NOV"), "asha", newest_wins=True)
+    data = {r["data"]["customer"]: r["data"] for r in lake.records(lake.rows("SELECT name FROM datasets")[0]["name"], 100)["records"]}
+    assert data["Person 5"]["date"] is None and data["Person 5"]["_rescued"]["date"] == "next week" and data["Person 6"]["bank"] is None
+
+
+def test_rows_under_the_total_line_are_left_out_until_they_move_above_it(lake):
+    extra = row(31, Amount=5000)
+    t = lake.add_file("a.xlsx", month(30, below=[extra]), "asha", newest_wins=True)["tables"][0]
+    assert (t["below_total"], t["total"]["row"], t["total"]["values"]["amount"]) == ([33], 32, sum(range(1, 31)) * 100)
+    assert lake.records("payments")["total"] == 30 and not find(lake, customer="person 31")
+    lake.add_file("b.xlsx", month(31, _31=extra), "asha", newest_wins=True)
+    assert find(lake, customer="person 31")[0]["data"]["amount"] == 5000 and lake.records("payments")["total"] == 31
+
+
+def test_a_total_line_with_notes_under_it_is_still_the_total_line(lake):
+    under = [[None, None, "checked", None, 46500, None], [None] * 6, [None] * 6, row(31, Amount=5000), row(32, Amount=6000)]
+    data = book([row(i) for i in range(1, 31)] + [[None] * 6, ["Total Amount", None, None, None, 46500, None], *under])
+    t = lake.add_file("a.xlsx", data, "asha", newest_wins=True)["tables"][0]
+    assert t["total"]["row"] == 33 and {37, 38} <= set(t["below_total"]) and lake.records("payments")["total"] == 30
+
+
+def test_merged_cells_fill_records_that_were_loaded_blank(lake):
+    """A lake filled before merged cells were understood holds blanks. The next file fills them and adds no second copy."""
+    rows = [row(i, Bank="HDFC" if i % 5 == 1 else None) for i in range(1, 31)]
+    lake.add_file("jan.xlsx", book(rows), "asha", OLD)
+    wb = openpyxl.load_workbook(io.BytesIO(book(rows)))
+    for top in range(2, 32, 5):
+        wb.active.merge_cells(f"F{top}:F{top + 4}")
+    out = io.BytesIO()
+    wb.save(out)
+    t = lake.add_file("feb.xlsx", out.getvalue(), "asha", OLD + timedelta(30))["tables"][0]
+    assert (t["dataset"], t["new"], t["changed"]) == ("payments", 0, 24)
+    assert {r["data"]["bank"] for r in find(lake)} == {"HDFC"} and len(find(lake)) == 30

@@ -6,10 +6,13 @@ import re
 import urllib.request
 from collections import Counter, defaultdict
 
+import pyarrow as pa
+
 from .columns import clean
 from .engine import letter, q, slug
 from .lake import LakeError, dumps, named, now, widen
 from .tables import corrected, read_workbook
+from .tabs import sense
 
 EXACT = {"integer", "decimal", "date", "datetime", "phone", "email"}  # an agent may not choose between two of these
 
@@ -41,6 +44,7 @@ def find(lake):
     home = {}
     for p in lake.rows("SELECT p.dataset, f.name, p.sheet FROM places p JOIN files f USING (file_id) ORDER BY f.modified DESC, p.first_row"):
         home.setdefault(p["dataset"], f"{p['name']} / {p['sheet']}")
+    out += sense(lake)
     for d in sorted(sets, key=lambda d: (home.get(d["name"], ""), d["name"])):
         if d["needs_check"]:
             out.append(dict(id=short_id("table", d["name"]), kind="table", dataset=d["name"], sheet=home.get(d["name"], ""), records=size.get(d["name"], 0),
@@ -131,7 +135,7 @@ def show(lake, issue_id, start=None, count=15):
     with lake.lock:
         x = one(lake, issue_id)
         evidence = []
-        for name in [x[k] for k in ("dataset", "other") if k in x] if x["kind"] in ("table", "same") else []:
+        for name in x["datasets"][:6] if "datasets" in x else [x[k] for k in ("dataset", "other") if k in x] if x["kind"] in ("table", "same") else []:
             all_places = places(lake, name)
             p = all_places[0]
             rows = lake.rows("SELECT data FROM records WHERE dataset = ? AND NOT deleted ORDER BY excel_row LIMIT 3", [name])
@@ -156,8 +160,8 @@ def close(lake, issue_id, why, actor, also=()):
     """The engine was right, or the two datasets really are different."""
     with lake._transaction():
         for x in [one(lake, i) for i in dict.fromkeys([issue_id, *also])]:
-            if x["kind"] not in ("table", "same", "question"):
-                raise LakeError(409, "Only a table, a pair of datasets or a question can be closed. Fix this one, or flag it.")
+            if x["kind"] not in ("table", "same", "tabs", "role", "question"):
+                raise LakeError(409, "Only a table, datasets that look alike, a tab's role or a question can be closed. Fix this one, or flag it.")
             if x["kind"] == "table":
                 lake.con.execute("UPDATE datasets SET needs_check = FALSE WHERE name = ?", [x["dataset"]])
             note(lake, x, "closed", actor, why)
@@ -194,12 +198,18 @@ def fix(lake, issue_id, change, actor, person):
         with lake._transaction():
             x = one(lake, issue_id)
             question = change.pop("question", None)
+            if x["kind"] != "tabs" and any(isinstance(v, dict) for v in (change.get("names") or {}).values()):
+                raise LakeError(422, "Each name must be text here. Only tabs take names per dataset.")
             if x["kind"] == "table" and change.get("not_a_table"):
                 result = set_aside(lake, x, change, actor)
             elif x["kind"] == "table":
                 result = fix_table(lake, x, change, actor)
             elif x["kind"] == "same":
                 result = join(lake, x, change, actor)
+            elif x["kind"] == "tabs":
+                result = join_tabs(lake, x, change, actor)
+            elif x["kind"] == "role":
+                result = put_aside(lake, x, change, actor)
             elif x["kind"] in ("file", "question"):
                 raise LakeError(409, "This needs a person.")
             else:
@@ -278,6 +288,7 @@ def keep_aside(lake, cells):
 
 
 def drop_dataset(lake, name):
+    lake.con.execute("DELETE FROM rules WHERE kind = 'tab' AND dataset = ?", [name])
     lake.con.execute(f"DROP VIEW IF EXISTS data.{q(name)}")
     lake.con.execute("DELETE FROM datasets WHERE name = ?", [name])
 
@@ -293,6 +304,66 @@ def set_aside(lake, x, change, actor):
     lost = keep_aside(lake, cells)
     note(lake, x, "closed", actor, "not a table")
     return dict(removed=x["dataset"], records_before=count, left_out=lost[:30], left_out_rows=len(lost))
+
+
+def put_aside(lake, x, change, actor):
+    """A summary, choices, notes or forms: keep the cells aside, now and in later files."""
+    if change.get("not_a_table") is not True:
+        raise LakeError(422, "Send not_a_table: true, or close the issue if these are records.")
+    done = []
+    for name in x["datasets"]:
+        p, d = places(lake, name)[0], lake._dataset(name)
+        done.append(set_aside(lake, dict(x, dataset=name), change, actor))
+        lake._bulk("rules", [dict(kind="aside", dataset=name, sheets=d["sheets"], labels=sorted(named(p["names"])), columns=[], names={})])
+    return dict(removed=[r["removed"] for r in done], records_before=sum(r["records_before"] for r in done), left_out=[c for r in done for c in r["left_out"]][:30], left_out_rows=sum(r["left_out_rows"] for r in done))
+
+
+def join_tabs(lake, x, change, actor):
+    """Several tabs are one list. Each record gets the name of its tab, so equal rows of two tabs stay two records."""
+    first, *others = x["datasets"]
+    if unknown := set(change) - {"tab_field", "names", "preview"}:
+        raise LakeError(422, f"Tabs are joined with tab_field and names, not {', '.join(sorted(unknown))}.")
+    field, known = change.get("tab_field"), lake.tab_fields().get(first)
+    if not field or slug(field) != field or (known and field != known):
+        raise LakeError(422, f"Send tab_field: '{known}', as before." if known else "Send tab_field: the name of the field that will hold the tab's name, such as branch or month. Close the issue if they are different lists.")
+    names = x["suggest"].get("names", {}) if change.get("names") is None else change["names"]
+    if set(names) - set(others) or not all(isinstance(m, dict) for m in names.values()):
+        raise LakeError(422, f"names looks like {{dataset: {{field there: field in {first}}}}}, for {', '.join(others)}.")
+    lead, before = lake._dataset(first), {n: lake.rows("SELECT count(*) AS n FROM records WHERE dataset = ? AND NOT deleted", [n])[0]["n"] for n in x["datasets"]}
+    untouched(lake, others)
+    labels = sorted(named(lead["fields"]) - set(lead["spread"]) - {field})
+    sheets, bare = set(lead["sheets"]), []
+    for name in x["datasets"]:
+        if name != first or not known:
+            name_tab(lake, name, field, actor)
+    for name in others:
+        sheets |= set(lake._dataset(name)["sheets"])
+        bare += [(name, p) for p in places(lake, name) if not named(p["names"])]
+        join(lake, dict(x, dataset=name, other=first, tab_field=field), dict(join=True, names=names.get(name, {})), actor)
+    if not known:
+        lake._bulk("rules", [dict(kind="tab", dataset=first, sheets=[], labels=[], columns=[], names=dict(field=field))])
+    lake._bulk("rules", [dict(kind="join", dataset=first, sheets=sorted(sheets), labels=labels, columns=[], names={})])
+    lake._bulk("rules", [dict(kind="names", dataset=first, sheets=[p["sheet"]], labels=[], columns=p["columns"], names={str(c): names.get(name, {}).get(n, n) for c, n in zip(p["columns"], p["names"])}) for name, p in bare])
+    note(lake, x, "closed", actor, dumps({k: v for k, v in change.items() if k != "preview"}))
+    return dict(records_before=before, removed=others, **summary(lake, first))
+
+
+def name_tab(lake, dataset, field, actor):
+    """Write each Excel record's tab name into a field of its own."""
+    fields = lake._dataset(dataset)["fields"]
+    if field in fields:
+        raise LakeError(422, f"{dataset} already has a field called {field}. Choose another name.")
+    rows = lake.rows("SELECT lake_id, data, excel, excel_sheet, version FROM records WHERE dataset = ? AND excel IS NOT NULL", [dataset])
+    at = now()
+    for r in rows:
+        r["tab"] = {field: r["excel_sheet"].strip()}
+    lake.con.register("tab", pa.table({"lake_id": pa.array([r["lake_id"] for r in rows], pa.string()), **{k: pa.array([dumps(json.loads(r[k]) | r["tab"]) for r in rows], pa.string()) for k in ("data", "excel")}}))
+    lake.con.execute("UPDATE records r SET data = tab.data, excel = tab.excel, version = r.version + 1, updated_at = ? FROM tab WHERE r.lake_id = tab.lake_id", [at])
+    lake.con.unregister("tab")
+    lake._log([dict(changed_at=at, actor=actor, source="fix", action="update", dataset=dataset, lake_id=r["lake_id"], before={field: None}, after=r["tab"]) for r in rows])
+    fields[field] = "text"
+    lake.con.execute("UPDATE datasets SET fields = ? WHERE name = ?", [json.dumps(fields, ensure_ascii=False), dataset])
+    lake._view(dataset, fields)
 
 
 def fix_table(lake, x, change, actor):
@@ -389,6 +460,7 @@ def join(lake, x, change, actor):
     for r in rows:
         groups[r["file_id"], r["sheet"]].append(r)
     forget(lake, a, actor)
+    lake.con.execute("UPDATE rules SET dataset = ? WHERE dataset = ? AND kind <> 'tab'", [b, a])
     drop_dataset(lake, a)
     fields = target["fields"]
     for f, t in source["fields"].items():
@@ -402,7 +474,7 @@ def join(lake, x, change, actor):
         incoming = [(n, {names.get(f, f): v for f, v in json.loads(r["excel"]).items()}) for n, r in enumerate(group)]  # n, because two tables can share an Excel row
         mine = named({f for _, v in incoming for f in v}) or {f for _, v in incoming for f in v}
         keys = sorted((mine & set(target["fields"])) - set(spread) - {"_rescued"}) or sorted(mine)
-        overlap, keys = lake._agree([v for _, v in incoming], [json.loads(r["e"]) for r in lake.rows("SELECT coalesce(excel, data) AS e FROM records WHERE dataset = ?", [b])], keys)
+        overlap, keys = lake._agree([v for _, v in incoming], [json.loads(r["e"]) for r in lake.rows("SELECT coalesce(excel, data) AS e FROM records WHERE dataset = ?", [b])], keys) if not x.get("tab_field") else (0.0, keys)  # rows of two tabs are never the same record
         file, used = files[file_id] | dict(added_by=actor), defaultdict(set)
         done = lake._merge(b, file, sheet, incoming, keys, overlap, set(), used[b])
         shared += done["changed"] + done["already_known"]
@@ -416,6 +488,6 @@ def join(lake, x, change, actor):
         lake._bulk("conflicts", lake._missing(b, file, used[b]))
     lake._bulk("places", [p | dict(dataset=b) for p in old_places])
     lake._view(b, fields)
-    lake._bulk("rules", [dict(kind="join", dataset=b, sheets=source["sheets"], labels=sorted(named(source["fields"]) - set(source["spread"])), columns=[], names=names)])
+    lake._bulk("rules", [dict(kind="join", dataset=b, sheets=source["sheets"], labels=sorted(named(source["fields"]) - set(source["spread"]) - {x.get("tab_field")}), columns=[], names=names)])
     note(lake, x, "closed", actor, dumps({k: v for k, v in change.items() if k != "preview"}))
     return dict(records_before={a: len(rows), b: there}, rows_in_both=shared, removed=a, **summary(lake, b))

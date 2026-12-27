@@ -8,14 +8,14 @@ import pyarrow as pa
 
 from .columns import clean, infer, is_serial, spread_columns
 from .relate import ALIASES, find_copies, find_links, match_fields
-from .rows import train
+from .rows import spaced, train
 from .tables import CHECK, find_tables, read_workbook
 
 ARROW = {"integer": pa.int64(), "decimal": pa.float64(), "date": pa.date32(), "datetime": pa.timestamp("us"), "boolean": pa.bool_()}
 
 
 def slug(s, fallback="x"):
-    return re.sub(r"\W+", "_", str(s or "").lower()).strip("_")[:50].strip("_") or fallback
+    return re.sub(r"\s+", "_", spaced(str(s or "").lower())).strip("_")[:50].strip("_") or fallback
 
 
 def unique(names):

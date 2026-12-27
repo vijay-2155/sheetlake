@@ -34,9 +34,10 @@ class Fix(BaseModel):
     last_row: int | None = Field(None, ge=1)
     not_a_table: bool | None = None
     question: str | None = Field(None, min_length=10, max_length=1000, description="Something a person should still answer")
-    names: dict[str, str] | None = None
+    names: dict[str, str | dict[str, str]] | None = None
     replaces: list[str] | None = None
     join: bool | None = None
+    tab_field: str | None = Field(None, description="Joins tabs that are one list. The field that will hold the tab's name, such as branch or month")
     keep: str | None = None
 
 
@@ -138,13 +139,14 @@ def make_app(folder=None, key=None, model=None, blueprint_key=None, agent_key=No
         return blueprint.build(lake(), rows)
 
     @app.post("/files", dependencies=guard, summary="Add an Excel file: send its bytes as the request body")
-    async def add_file(request: Request, name: str, modified: datetime | None = None, x_actor: Actor = "unknown"):
+    async def add_file(request: Request, name: str, modified: datetime | None = None, preview: bool = False, newest_wins: bool = False, x_actor: Actor = "unknown"):
+        """preview=true changes nothing and returns the records as they would be. newest_wins=true answers this file's questions in its favour."""
         body = bytearray()
         async for chunk in request.stream():
             body += chunk
             if len(body) > MAX_FILE:
                 raise HTTPException(413, f"Files can be up to {MAX_FILE >> 20} MB.")
-        return await run_in_threadpool(lake().add_file, name, bytes(body), x_actor, utc(modified))
+        return await run_in_threadpool(lake().add_file, name, bytes(body), x_actor, utc(modified), preview, newest_wins)
 
     @app.get("/files", dependencies=guard)
     def files():
@@ -153,6 +155,10 @@ def make_app(folder=None, key=None, model=None, blueprint_key=None, agent_key=No
     @app.get("/datasets", dependencies=guard, summary="What is in the lake. search='phone' finds datasets with phone numbers")
     def datasets(search: str | None = None):
         return lake().catalog(search)
+
+    @app.put("/datasets/{name}", dependencies=guard, summary="Make an empty dataset for records your app sends. Safe to repeat")
+    def add_dataset(name: str):
+        return lake().add_dataset(name)
 
     @app.get("/datasets/{name}/records", dependencies=guard, summary="Read records. Add field=value to filter, as_of=time to see the past")
     def records(name: str, request: Request, limit: Annotated[int, Query(ge=1, le=1000)] = 100, offset: Annotated[int, Query(ge=0)] = 0, as_of: datetime | None = None):

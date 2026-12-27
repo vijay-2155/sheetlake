@@ -27,6 +27,10 @@ You will see real records. Do not copy them into code, commits, logs or other se
 | `table` | It is notes, a chart, a filter bar or loose cells | `POST /issues/{id}/fix` with `{"not_a_table": true}`. The cells are kept aside |
 | `same` | Both hold versions of one list: the same people, items or dates appear in both | `POST /issues/{id}/fix` with `{"join": true}`. Add `"names": {"field in dataset": "field in other"}` for renamed columns |
 | `same` | They are different things, such as two branches or two years | close it |
+| `tabs` | The tabs are one list, split by month, branch or the like | `POST /issues/{id}/fix` with `{"tab_field": "branch"}`, see below |
+| `tabs` | The tabs are different things, such as bookings and cancellations, or you cannot tell | close it, or flag it when you cannot tell |
+| `role` | The tab holds totals of another tab, choices for dropdowns or instructions, as `role` says | `POST /issues/{id}/fix` with `{"not_a_table": true}`. It stays out of later files too |
+| `role` | It holds records after all | close it. For `forms`: flag it, because forms are not turned into records yet |
 | `values` | Only the spelling or format differs, such as `HDFC` and `HDFC BANK` | `POST /issues/{id}/fix` with `{"keep": "app"}` or `{"keep": "excel"}`, for all of its values |
 | `rows`, `file` | Never: a person decides | flag it |
 
@@ -42,6 +46,17 @@ Fixing a table:
 - `replaces`: other datasets that are pieces of this same table. They are removed, so widen `columns` to cover them.
 - The lake remembers the fix and uses it for later files with the same heading.
 - Fixing a table gives its records new lake_ids.
+
+Joining tabs:
+
+```json
+{"tab_field": "branch", "names": {"feb": {"amt": "amount"}}, "preview": true}
+```
+
+- `tab_field` is the name of a new field that holds the tab's name. Choose what the tabs stand for: branch, month, year.
+- `suggest` holds the names that seem to match. They are used unless you send `names`: {dataset: {its field: field in the first dataset}}. Check each one.
+- Two columns with amounts are the same only if the names say so. Never join a payment with an incentive.
+- Equal rows on two tabs stay two records. The records of the joined tabs get new lake_ids.
 
 ## Flag instead of guessing when
 

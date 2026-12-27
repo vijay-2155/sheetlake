@@ -34,6 +34,7 @@ uv run python eval/check.py FOLDER LABELS.json # heading rows against your own a
 | `rows.py`, `tables.py` | Find headings and tables in a sheet |
 | `columns.py`, `relate.py` | Types, matching columns and links |
 | `lake.py` | Storage, versions, history and conflicts |
+| `tabs.py` | What each tab is for, and which belong together |
 | `review.py` | Problems, fixes and questions |
 | `blueprint.py` | The description without real records |
 | `api.py`, `load.py`, `cli.py` | Web API, folder loader and one-time report |

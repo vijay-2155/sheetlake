@@ -10,7 +10,7 @@ from sheetlake.columns import infer, number, phone, spread_columns
 from sheetlake.engine import run
 from sheetlake.relate import ALIASES, name_similarity
 from sheetlake.rows import blank, fake_sheet, train
-from sheetlake.tables import CHECK, find_tables, rule_header
+from sheetlake.tables import CHECK, find_tables, read_workbook, rule_header
 
 
 @pytest.fixture(scope="session")
@@ -169,3 +169,71 @@ def test_doubtful_tables_are_marked_with_the_reason(model):
         assert t.confidence < CHECK and any(why in n for n in t.notes)
     tables, skipped = find_tables([["Insert drawing here", "see John"]], [], model)
     assert not tables and skipped == [(0, [0, 1], "a single line, not a table")]  # set aside, not lost
+
+
+def test_lists_of_numbers_stay_text():
+    from sheetlake.columns import infer, number
+    plots = infer([10, 12, 33, 47, 51, 60, 62, 70, 71, 80, 90, 95, "60,61", "125,126", "69,71,72", "157,158,163,164,165,166"])
+    assert plots["type"] == "text" and plots["values"][-1] == "157,158,163,164,165,166" and plots["values"][0] == "10"
+    assert number("60,61") is None and number("1,50,000") == 150000 and number("₹ 42,500") == 42500 and number("1,234,567.5") == 1234567.5
+    amounts = infer([100, 200, 300, 400, "1,50,000", "42,500", "1,50,00"])  # one typing mistake does not turn money into text
+    assert amounts["type"] == "integer" and amounts["values"][4] == 150000 and amounts["misfits"] == [(6, "1,50,00")]
+
+
+HEAD = ["Region", "Name", "Item", "Amount"]
+BODY = [["North", "Asha", "Pen", 120], [None, "Ravi", "Ink", 455], [None, "Tara", "Cap", 41], ["South", "Meena", "Pen", 310], [None, "John", "Cap", 275], [None, "Uma", "Ink", 27]]
+
+
+def read(path, model, rows, *merges):
+    """Through a real file, because the merges come from there. Returns (first table, its grid, skipped)."""
+    wb = openpyxl.Workbook()
+    for r in rows:
+        wb.active.append(r)
+    for m in merges:
+        wb.active.merge_cells(m)
+    wb.save(path)
+    _, grid, found = next(read_workbook(path))
+    tables, skipped = find_tables(grid, found, model)
+    return tables[0], [[grid[r][c] for c in tables[0].columns] for r in tables[0].rows], skipped
+
+
+def test_merged_cells_hold_for_every_row(tmp_path, model):
+    f = tmp_path / "a.xlsx"
+    regions = ["North"] * 3 + ["South"] * 3
+    t, rows, _ = read(f, model, [HEAD, *BODY], "A2:A4", "A5:A7")
+    assert [r[0] for r in rows] == regions and t.confidence >= CHECK
+    _, rows, _ = read(f, model, [HEAD, *[[r[0] or '"', *r[1:]] for r in BODY]])
+    assert [r[0] for r in rows] == regions
+    dates = [[datetime(2025, 1, 5) if r[0] else None, *r[1:]] for r in BODY]
+    _, rows, _ = read(f, model, [["Date", *HEAD[1:]], *dates], "A2:A4", "A5:A7")
+    assert [str(r[0]) for r in rows] == ["2025-01-05"] * 6
+    # subtotals inside the merged group are still totals, and its empty rows are not records
+    t, rows, skipped = read(f, model, [HEAD, *BODY[:3], [None, "Sub Total", None, 616], *BODY[3:], [None] * 4, [None, "Sub Total", None, 612]], "A2:A5", "A6:A10")
+    assert [r[0] for r in rows] == regions and sum(r[3] for r in rows) == 1228 and [r for r, *_ in skipped] == [4, 9]
+
+
+def test_merged_amounts_are_not_counted_twice(tmp_path, model):
+    rows = [["Invoice", "Client", "Phone", "Paid"], *[[f"I-{i}", f"Person {i}", 9876543210 if i == 1 else None if i < 4 else 9876543210 + i, 900 if i == 1 else None if i < 4 else i * 10] for i in range(1, 9)]]
+    t, got, _ = read(tmp_path / "a.xlsx", model, rows, "C2:C4", "D2:D4")
+    assert sum(r[3] or 0 for r in got) == 900 + 300 and [r[2] for r in got[:3]] == [9876543210] * 3
+    assert t.confidence < CHECK and any("Excel row 2" in n for n in t.notes)
+    rows[1][3] = "₹ 900"  # typed as text, still money
+    assert [r[3] for r in read(tmp_path / "a.xlsx", model, rows, "D2:D4")[1][:3]] == ["₹ 900", None, None]
+
+
+def test_what_looks_merged_or_grouped_is_marked(tmp_path, model):
+    f = tmp_path / "a.xlsx"
+    t, rows, _ = read(f, model, [HEAD, *BODY])  # blanks without a merge may be missing data
+    assert rows[1][0] is None and t.confidence < CHECK and any("first column is empty on 4 of 6" in n for n in t.notes)
+    t, rows, skipped = read(f, model, [HEAD[1:], ["North", None, None], *[r[1:] for r in BODY[:3]], ["South", None, None], *[r[1:] for r in BODY[3:]]], "A2:C2", "A6:C6")
+    assert len(rows) == 6 and [r for r, *_ in skipped] == [1, 5] and t.confidence < CHECK
+    sideways = [["Name", "Asha", "Ravi", "Meena"], ["City", "Pune", "Goa", "Agra"], ["Phone", 9876543210, 9876543211, 9876543212], ["Amount", 120, 455, 310]]
+    t, _, _ = read(f, model, sideways)
+    assert t.confidence < CHECK and any("sideways" in n for n in t.notes)
+
+
+def test_merged_headings_on_three_levels(tmp_path, model):
+    rows = [["Name", 2024, None, None, None, 2025, None, None, None], [None, "Jan", None, "Feb", None, "Jan", None, "Feb", None], [None, *["Plan", "Done"] * 4]]
+    rows += [[f"Person {i}", *(i * 100 + k for k in range(8))] for i in range(1, 9)]
+    t, got, _ = read(tmp_path / "a.xlsx", model, rows, "A1:A3", "B1:E1", "F1:I1", "B2:C2", "D2:E2", "F2:G2", "H2:I2")
+    assert t.names == ["Name", *(f"{y} {m} {k}" for y in (2024, 2025) for m in ("Jan", "Feb") for k in ("Plan", "Done"))] and len(got) == 8

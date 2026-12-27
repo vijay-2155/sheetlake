@@ -6,13 +6,27 @@
 |---|---|
 | Heading row | Random forest (scikit-learn), trained at start-up on generated messy sheets. Rising dates or years across a row are a fixed rule |
 | Total rows | Checked by adding up the rows above |
-| Doubtful tables | Marked when the heading is unsure, no column is filled on every row, or many values have no column name |
+| Merged cells and ditto marks | Text and dates are filled down before anything else is read. Merged numbers are not, because every sum would grow |
+| Doubtful tables | Marked when the heading is unsure, no column is filled on every row, many values have no column name, a number is merged over rows, a line is merged across the table, the first column is mostly empty, or most columns mix text and numbers |
 | Shifted columns with no heading | Column profiles aligned with Needleman-Wunsch. Always marked for checking |
 | Types | The type that fits most of the column. Values that do not fit are kept beside it |
 | Values used as columns | Columns that add up to a total column, or column names that are months |
 | Same field, different names | TF-IDF on names, shared values and known aliases, then clustering |
 
 Nothing is dropped silently: each unused row is stored with the reason.
+
+## Sensing what a tab is for
+
+`tabs.py` compares the tabs of one file and asks. It never joins or removes anything by itself.
+
+| Tab | How it is recognised |
+|---|---|
+| Part of a list | At least 70% of the columns match by name. Amounts and dates need nearly the same name. A tab without a heading is matched by the order and kinds of its columns |
+| Summary | At least 60% of its numbers are totals of a larger tab: per tab, per month or per value of a text column |
+| Choices for dropdowns, notes | Columns filled from the top, of different lengths, no value twice; or a single column of text |
+| Forms | The same labels on the left of several tabs, with names, dates and numbers mixed beside them |
+
+After a yes, each record holds the name of its tab, and a row is only compared with rows of the same tab. The answer is kept for later files.
 
 ## Following versions
 

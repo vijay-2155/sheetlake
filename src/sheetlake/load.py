@@ -39,4 +39,14 @@ def main():
             continue
         total = lambda k: sum(t[k] for t in done["tables"])
         print(f"{f.name}: already loaded" if done["already_loaded"] else f"{f.name}: {total('new')} new, {total('changed')} changed, {total('already_known')} already known, {total('conflicts')} to review")
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{a.url}/issues", headers={"Authorization": f"Bearer {key}"})) as r:
+            found = json.load(r)
+        if waiting := found["counts"].get("open"):
+            print(f"\n{waiting} questions are open. See GET /issues.")
+        for x in found["issues"]:
+            if x["kind"] in ("tabs", "role"):
+                print(f"- {x['file']}: {x['problem']}")
+    except (OSError, ValueError) as e:  # the files are loaded, only the list of questions is not shown
+        print(f"\nThe questions could not be read: {e}")
     raise SystemExit(1 if failed else 0)
