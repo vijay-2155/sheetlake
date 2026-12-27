@@ -251,7 +251,8 @@ def _merged(grid, merges, t, skipped):
     if across and across < rows:
         t.rows = [r for r in t.rows if r not in across]
         skipped += [(r, t.columns, "one cell merged across the table") for r in sorted(across)]
-        notes.append(f"Set aside {_some(across)}: one cell merged across the table. If it names the group of rows under it, those records do not say so.")
+        if any(r < t.rows[-1] for r in across):  # below the last record it is only a note
+            notes.append(f"Set aside {_some(across)}: one cell merged across the table. If it names the group of rows under it, those records do not say so.")
     amounts = {r1 for (r1, c1), (r2, _) in merges if r2 > r1 and r1 in rows and c1 in cols and r1 + 1 in rows and grid[r1][c1] is not None and _is_amount(grid[r1][c1])}
     if amounts:
         notes.append(f"A number is merged over several rows from {_some(amounts)}. It was kept on the first row only, so that sums stay right.")
@@ -263,13 +264,30 @@ def _some(rows):
     return f"Excel row{'s' * (len(rows) > 1)} {', '.join(str(r + 1) for r in rows[:10])}{' ...' if len(rows) > 10 else ''}"
 
 
+def _words_over_numbers(grid, t):
+    """Proof that the heading is one, whatever the model says: only words, and every column of numbers or dates, two at least, has one.
+    A second line of words in those columns may head another table, so then it proves nothing."""
+    amounts = []
+    for c in t.columns:
+        kinds = [kind(grid[r][c]) for r in t.rows if grid[r][c] is not None and not _hidden(grid[r][c])]
+        if 2 * sum(k in ("N", "D") for k in kinds) > len(kinds):
+            amounts.append(c)
+
+    def words(r):
+        return sum(kind(grid[r][c]) == "T" and not _hidden(grid[r][c]) for c in amounts)
+    return len(amounts) >= 2 and words(t.header_row) == len(amounts) and all(kind(grid[t.header_row][c]) in ("T", "") for c in t.columns) and not any(words(r) >= 2 for r in t.rows[1:])
+
+
 def _doubt(grid, t):
     """A heading can look right on something that is not a plain list. Mark it, and say why."""
+    if t.confidence < CHECK and not t.notes and _words_over_numbers(grid, t):
+        t.confidence = CHECK
     filled = [sum(grid[r][c] is not None for r in t.rows) for c in t.columns]
     if len(t.rows) >= 3 and max(filled) < 0.9 * len(t.rows):
         t.confidence = min(t.confidence, 0.5)
         t.notes.append("No column is filled on every row: this may be a form, a chart or notes instead of a list.")
-    unnamed = sum(n for n, name in zip(filled[1:], t.names[1:]) if not name)  # the first column is often left without a name
+    first = next((i for i, name in enumerate(t.names) if name), 0)  # the columns that say what the row is are often left without a name
+    unnamed = sum(grid[r][c] is not None and not _hidden(grid[r][c]) for c, name in list(zip(t.columns, t.names))[max(1, first):] if not name for r in t.rows)
     if unnamed > 0.2 * sum(filled):
         t.confidence = min(t.confidence, 0.5)
         t.notes.append("Many values are in columns without a name.")
@@ -284,6 +302,9 @@ def _doubt(grid, t):
     if units:
         t.confidence = min(t.confidence, 0.5)
         t.notes.append(f"The heading says that amounts are in {', '.join(sorted(units))}. They were kept as written, not multiplied.")
+    if gap := next(((a, b) for a, b in zip(t.rows, t.rows[1:]) if b - a > 6 and sum(not is_total([grid[r][c] for c in t.columns]) for r in range(a + 1, b)) >= 6), None):
+        t.confidence = min(t.confidence, 0.5)
+        t.notes.append(f"Six or more rows between Excel rows {gap[0] + 1} and {gap[1] + 1} are empty or no records. What stands below may be another table.")
     mixed = sum(p is not None and max(p[0].values()) < 0.7 for p in _profile(grid, t.rows, t.columns))
     if len(t.rows) >= 3 and mixed >= 3 and 2 * mixed > len(t.columns):
         t.confidence = min(t.confidence, 0.5)

@@ -7,7 +7,7 @@
 | Heading row | Random forest (scikit-learn), trained at start-up on generated messy sheets. Rising dates or years across a row are a fixed rule |
 | Total rows | Checked by adding up the rows above |
 | Merged cells and ditto marks | Text and dates are filled down before anything else is read. Merged numbers are not, because every sum would grow |
-| Doubtful tables | Marked when the heading is unsure, no column is filled on every row, many values have no column name, a number is merged over rows, a line is merged across the table, the first column is mostly empty, or most columns mix text and numbers |
+| Doubtful tables | Marked when the heading is unsure (words over two or more columns of numbers are proof enough), six or more rows inside it are empty or no records, no column is filled on every row, many values have no column name, a number is merged over rows, a line is merged across the table above some of its records, the first column is mostly empty, or most columns mix text and numbers |
 | Shifted columns with no heading | Column profiles aligned with Needleman-Wunsch. Always marked for checking |
 | Types | The type that fits most of the column. Values that do not fit are kept beside it |
 | Values used as columns | Columns that add up to a total column, or column names that are months |
@@ -46,7 +46,7 @@ at any earlier time is rebuilt from the changes. Erasing a record rewrites the w
 |---|---|
 | 1,800 random public Excel files (first version, December 23) | None crashed. No cell lost and no value changed |
 | 1,477 other public files, 45 million cells: governments of India, Japan, the UK, Ireland, Canada, Germany and others, aid agencies, 149 research deposits, statistics offices | None crashed. 7 could not be opened. No cell lost and no value changed |
-| 639 tables on 580 sheets of 14 statistics offices, marked by people (StatSheets) | 515 (81%) read right, 86 (13%) wrong but marked for checking, 38 (6%) wrong and not marked |
+| 639 tables on 580 sheets of 14 statistics offices, marked by people (StatSheets) | 515 (81%) read right, 92 (14%) wrong but marked for checking, 32 (5%) wrong and not marked |
 | 739 files that are versions of each other | No row missing and no wrong value. 716 of 823 returning tables were joined to their earlier version |
 | Server killed while many clients write | No accepted change was lost |
 | 104 tables judged by eye | The heading was right on 48 of the 54 that had a clear one. 3 of the 104 were read wrongly without being marked |
@@ -54,8 +54,9 @@ at any earlier time is rebuilt from the changes. Erasing a record rewrites the w
 Reading right means: the heading row, at least 95% of the rows and columns, and no other table mixed in. The first result was
 454 (71%). Stacked tables and rows that number the columns, `(1) (2) (3)`, caused about two thirds of the mistakes, and both were then improved while
 looking at one half of the files only. On the other half the result went from 73% to 79%, which is the fairer figure for new files. 30 of its
-610 Excel sheets are left out: 26 where the labels do not line up with the sheet, and 4 that took over 90 seconds. It also marks a lot: 24% of the
-tables in StatSheets were right but marked, and 56% of all tables in the 1,477 files were marked. These are mostly sheets made for printing,
+610 Excel sheets are left out: 26 where the labels do not line up with the sheet, and 4 that took over 90 seconds. It also marks a lot: 18% of the
+tables in StatSheets were right but marked (24% before the warnings were revised), and 52% of all tables in the 1,477 files were marked (56% before).
+Tabs of one file with the same columns are asked about once. These are mostly sheets made for printing,
 which are harder than the lists most companies keep. A tab with a million cells can take 20 seconds. "No cell lost" means that every cell is in a table or set aside with a reason.
 
 An earlier version also read a larger set of 17,718 public files. All opened except 4 that need a password.

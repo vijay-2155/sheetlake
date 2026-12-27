@@ -249,7 +249,7 @@ Still stuck? [Open an issue](https://github.com/vijay-2155/sheetlake/issues). **
 |---|---|
 | 1,477 public Excel files from governments, aid agencies, researchers and statistics offices | None crashed, 7 could not be opened, no cell lost |
 | 739 files that are versions of each other | No row missing, no wrong value. 87% of the returning tables were joined to their earlier version |
-| 639 tables that people marked by hand, on hard statistics sheets | 515 (81%) right, 86 (13%) wrong but marked for checking, 38 (6%) wrong and not marked |
+| 639 tables that people marked by hand, on hard statistics sheets | 515 (81%) right, 92 (14%) wrong but marked for checking, 32 (5%) wrong and not marked |
 
 So it does not lose your data, but it does not always understand a sheet. Check the tables it marks, and compare the totals. [How it was tested](docs/how-it-works.md#how-it-was-tested)
 
@@ -263,6 +263,7 @@ So it does not lose your data, but it does not always understand a sheet. Check 
 - Merged cells: text and dates are filled down to every row they cover. A merged number stays on its first row and is marked for checking. `.xlsb` files do not tell us which cells are merged.
 - Several tabs: tabs that look like one list, a summary, dropdown choices or forms are put to you as a question. They are recognised within one file, not across files. Forms, with one person per tab, are not turned into records.
 - Amounts such as `5 lakh` and `2 crore` are read as numbers. `10k`, `1.5L`, `2 Cr` and headings such as "Rs in lakhs" are marked, not converted.
+- It still asks more than it needs to: about half of all tables in the public files are marked, and many of those were read right.
 - Colours, struck-out text and cell comments are not read, and this is not marked.
 - A section name merged across the table is set aside and marked. Its records do not get the section as a field.
 - A formula that was never calculated, as in some files made by other programs, is read as empty. Open and save the file in Excel first.

@@ -227,6 +227,8 @@ def test_what_looks_merged_or_grouped_is_marked(tmp_path, model):
     assert rows[1][0] is None and t.confidence < CHECK and any("first column is empty on 4 of 6" in n for n in t.notes)
     t, rows, skipped = read(f, model, [HEAD[1:], ["North", None, None], *[r[1:] for r in BODY[:3]], ["South", None, None], *[r[1:] for r in BODY[3:]]], "A2:C2", "A6:C6")
     assert len(rows) == 6 and [r for r, *_ in skipped] == [1, 5] and t.confidence < CHECK
+    t, rows, skipped = read(f, model, [HEAD[1:], *[r[1:] for r in BODY], ["Source: sales office", None, None]], "A8:C8")
+    assert len(rows) == 6 and [r for r, *_ in skipped] == [7] and not any("merged across" in n for n in t.notes)  # a note under the table groups nothing
     sideways = [["Name", "Asha", "Ravi", "Meena"], ["City", "Pune", "Goa", "Agra"], ["Phone", 9876543210, 9876543211, 9876543212], ["Amount", 120, 455, 310]]
     t, _, _ = read(f, model, sideways)
     assert t.confidence < CHECK and any("sideways" in n for n in t.notes)
@@ -273,3 +275,27 @@ def test_tables_under_each_other(model):
     spaced = [r for i in range(20) for r in ([f"17-{i:04}-50", f"Station {i % 7}", "Hunt" if i % 4 else 5095037 + i], [None] * 3)]
     (t,), _ = find_tables([["Station no", "Location", "Contract"], *spaced], [], model)
     assert len(t.rows) == 20
+
+
+def test_a_warning_needs_a_reason():
+    from sheetlake.tables import Table, _doubt
+
+    def doubt(head, rows, at=None):
+        grid = [head, *[[None] * len(head)] * ((at or 1) - 1), *rows]
+        t = Table(0, 0.4, list(range(len(head))), [None if v is None else str(v) for v in head], [i for i in range(1, len(grid)) if any(v is not None for v in grid[i])])
+        _doubt(grid, t)
+        return t
+    rows = [[f"Shop {i}", i * 2.5, "(D)" if i == 3 else i * 7] for i in range(1, 9)]
+    assert doubt(["Shop", "Sales", "Visits"], rows).confidence >= CHECK  # the model was unsure, but words over numbers are a heading
+    for head in (["Shop 0", 12, 40], ["Asha", "Sales", None], ["Asha", "-", "Visits"]):  # maybe a record, which the blueprint must not show
+        assert doubt(head, rows).confidence < CHECK
+    assert doubt(["Name", "Town", "Team"], [["Asha", "Pune", "Red"], ["Ravi", "Goa", "Blue"]]).confidence < CHECK  # words over words prove nothing
+    assert doubt(["Shop", "Sales", "Visits"], [*rows, ["Town", "People", "Area"], *rows]).confidence < CHECK  # another table may begin inside
+    labels = doubt([None, None, "Sales", "Visits"], [["North", *r] for r in rows])
+    assert labels.confidence >= CHECK and not labels.notes  # what a row is about often stands under no name
+    gap = doubt(["Shop", "Sales", "Visits"], rows[:4] + [[None] * 3] * 6 + rows[4:])
+    assert gap.confidence < CHECK and "between Excel rows 5 and 12" in gap.notes[0]
+    grid = [["Shop", "Sales", "Visits"], *rows[:4], *[["Total", 9.5, 9]] * 6, *rows[4:]]
+    totals = Table(0, 0.9, [0, 1, 2], ["Shop", "Sales", "Visits"], [1, 2, 3, 4, 11, 12, 13, 14])
+    _doubt(grid, totals)
+    assert totals.confidence >= CHECK and not totals.notes  # rows set aside as totals are not a gap

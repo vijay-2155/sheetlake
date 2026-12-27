@@ -11,8 +11,8 @@ You will see real records. Do not copy them into code, commits, logs or other se
 
 ## Steps
 
-1. `GET /issues` lists the open issues, and `counts` says how many are left. Tables from one sheet come together: the first is the issue, the others are in its `also`.
-   Look at the sheet once and settle them together: `replaces` for pieces of one table, or `"also": ["id", "id"]` with close and flag for the same answer.
+1. `GET /issues` lists the open issues, and `counts` says how many are left. Tables from one sheet, and tabs of one file with the same columns, come together: the first is the issue, the others are in its `also`, each with its sheet.
+   Look at them once and settle them together: `replaces` for pieces of one table, or `"also": ["id", "id"]` with close and flag for the same answer.
 2. `GET /issues/{id}` shows one with its evidence. For a table: `excel_rows` (the sheet as it is), `heading_row`, `columns` and `read_as` (what the engine made of it).
    `same_sheet` lists other datasets read from that sheet: they may be pieces of the same table.
    Need other rows? Add `?start=200&count=30`.

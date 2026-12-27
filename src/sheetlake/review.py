@@ -84,15 +84,19 @@ def listed(lake, status="open"):
         raise LakeError(422, "status is open, flagged, closed or all.")
     with lake.lock:
         found = find(lake)
+        columns = {d["name"]: frozenset(named(json.loads(d["fields"]))) for d in lake.rows("SELECT name, fields FROM datasets")}
     out, first = [], {}
     for x in found:
         if status not in ("all", x["status"]):
             continue
-        if x["kind"] == "table" and (x["sheet"], x["status"]) in first:  # one sheet is one piece of work
-            first[x["sheet"], x["status"]].setdefault("also", []).append({k: x[k] for k in ("id", "dataset", "records", "problem")})
-            continue
-        if x["kind"] == "table":
-            first[x["sheet"], x["status"]] = x
+        if x["kind"] == "table":  # one sheet is one piece of work, and so are the tabs of one file with the same columns
+            same = [(x["sheet"], x["status"])] + ([(x["sheet"].rsplit(" / ", 1)[0], x["status"], c)] if (c := columns[x["dataset"]]) else [])
+            lead = next((first[k] for k in same if k in first), None)
+            for k in same:
+                first.setdefault(k, lead or x)
+            if lead:
+                lead.setdefault("also", []).append({k: x[k] for k in ("id", "dataset", "sheet", "records", "problem")})
+                continue
         out.append(x)
     return dict(counts=dict(Counter(x["status"] for x in found)), issues=out)
 

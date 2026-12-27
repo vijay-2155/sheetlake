@@ -210,3 +210,22 @@ def test_one_answer_can_cover_a_whole_sheet(web):
     assert len(f["also"]) == 1
     ask(web, "POST", f"/issues/{x['id']}/close", {"why": "They are fine.", "also": also}, KEY)
     assert ask(web, "GET", "/issues?status=all")["issues"] == []
+
+
+def test_tabs_with_the_same_columns_are_one_question(web):
+    wb = openpyxl.Workbook()
+    for n, name in enumerate(("Pune", "Goa", "Agra", "Staff")):
+        ws = wb.active if n == 0 else wb.create_sheet()
+        ws.title = name
+        ws.append(["Shop", "Sales in lakhs", "Visits"] if name != "Staff" else ["Person", "Pay in lakhs", "Days"])
+        for i in range(1, 9):
+            ws.append([f"{name} {i}", i * 2.5 + n * 100, i * 7 + n * 50])
+    out = io.BytesIO()
+    wb.save(out)
+    send(web, "shops.xlsx", out.getvalue())
+    got = ask(web, "GET", "/issues")
+    tables = [x for x in got["issues"] if x["kind"] == "table"]
+    assert sorted(sorted([x["sheet"], *(a["sheet"] for a in x.get("also", []))]) for x in tables) == [["shops.xlsx / Agra", "shops.xlsx / Goa", "shops.xlsx / Pune"], ["shops.xlsx / Staff"]]
+    shops = next(x for x in tables if "also" in x)
+    ask(web, "POST", f"/issues/{shops['id']}/close", {"why": "Lakhs are right.", "also": [a["id"] for a in shops["also"]]})
+    assert [x["sheet"] for x in ask(web, "GET", "/issues")["issues"] if x["kind"] == "table"] == ["shops.xlsx / Staff"]
